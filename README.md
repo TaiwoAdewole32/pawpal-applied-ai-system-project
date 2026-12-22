@@ -4,7 +4,7 @@
 
 **Can an AI improve a pet-care schedule without making unsafe or invalid changes?**
 
-PawPal Sentinel adds an AI review layer to PawPal+, a deterministic Streamlit
+PawPal Sentinel adds an AI review layer to PawPal+, a Streamlit
 pet-care scheduler. An LLM critic finds problems in the day's plan, and an LLM
 repair agent proposes fixes. Nothing reaches the live schedule until the
 proposal has passed schema-enforced output, strict parsing, evidence checks, a

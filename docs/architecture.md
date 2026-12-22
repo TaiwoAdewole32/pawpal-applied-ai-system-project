@@ -8,13 +8,13 @@ AI review flows through the system, and why it is built this way.
 ```
 app.py                          Streamlit UI (the only entry point outside the package)
 src/pawpal/
-  domain.py                     Owner / Pet / Task / Scheduler: the deterministic PawPal+ core
+  domain.py                     Owner / Pet / Task / Scheduler: the PawPal+ core
   persistence.py                Atomic JSON writes (temp file, fsync, os.replace); corrupt-file backup
   snapshot.py                   Frozen ScheduleSnapshot plus version hash; typed AI response models and strict from_dict parsers
-  validator.py                  ScheduleValidator (deterministic trust boundary) and apply_approved_changes
+  validator.py                  ScheduleValidator (trust boundary) and apply_approved_changes
   retrieval.py                  Keyword retrieval over data/care_rules.md (no AI, path-confined)
   sentinel.py                   PawPalSentinel orchestrator: review_plan / approve / reject
-  run_log.py                    Allowlisted JSONL logging of runs and owner decisions
+  run_log.py                    Allow listed JSONL logging of runs and owner decisions
   _util.py                      Time, overlap and UTC helpers shared across modules
   ai/
     base.py                     AIClient protocol, strict JSON parser, secret-safe payload and error handling
@@ -84,7 +84,7 @@ stage works on the immutable snapshot.
 | Typed validation | `snapshot.py: CriticResult/RepairResult.from_dict` | Unknown task IDs, rule sections that were never retrieved, length and count limits |
 | Evidence grounding | `sentinel.py: _unsupported_critic_issues` | Critic issues with no deterministic support (hallucinated conflicts) |
 | Repair scope | `agents/repair.py` | Changes to tasks the critic did not flag |
-| Deterministic validator | `validator.py: ScheduleValidator` | Moving fixed or medication tasks, bad times, outside availability, new conflicts |
+| Validator | `validator.py: ScheduleValidator` | Moving fixed or medication tasks, bad times, outside availability, new conflicts |
 | Human approval and staleness | `sentinel.py: approve` | Applying a proposal after the schedule changed, or approving twice (`run_id` registry) |
 | Atomic apply | `validator.py`, `persistence.py` | Partial writes; any failure restores every task time |
 
