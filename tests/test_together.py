@@ -194,3 +194,48 @@ def test_sidebar_shows_the_owner_right_after_the_first_save(app):
     assert [m.value for m in app.sidebar.markdown] == ["**Owner:** Avery"]
     assert not any("No owner profile saved" in c.value for c in app.sidebar.caption)
     assert any("Owner saved: Avery" in s.value for s in app.success)
+
+
+# --- AI review of a shared task ----------------------------------------------
+
+
+def test_critic_prompt_explains_tasks_done_together():
+    from pawpal.agents.critic import PLAN_CRITIC_SYSTEM_PROMPT
+
+    assert "group_id" in PLAN_CRITIC_SYSTEM_PROMPT
+
+
+def test_ai_calling_a_shared_walk_a_conflict_is_set_aside(shared_walk):
+    """The schedule evidence has no conflict, so the claim is never acted on."""
+    from pawpal.sentinel import PawPalSentinel, WorkflowStatus
+    from support.fakes import QueueAIClient
+    from support.responses import critic_needs, no_rules
+
+    owner, _, _ = shared_walk
+    client = QueueAIClient(critic_needs(("walk-a", "walk-b")))
+    sentinel = PawPalSentinel(client, rule_retriever=no_rules, enable_logging=False)
+    run = sentinel.review_plan(owner)
+
+    assert run.status is WorkflowStatus.NO_REPAIR_NEEDED
+    assert run.unsupported_issue_indices == (0,)
+    assert run.validated_changes == ()
+    assert len(client.calls) == 1  # no repair request was sent
+
+
+def test_ai_review_page_shows_set_aside_claims_instead_of_an_issue(app):
+    from support.responses import critic_needs
+
+    with_owner_and_pets(app, "Mochi", "Jack")
+    goto(app, "Schedule a Task")
+    _add_together(app, "Morning Walk", 10, "Mochi", ["Jack"])
+    ids = tuple(t.taskId for t in owner_of(app).scheduler.tasks)
+
+    goto(app, "AI Review")
+    app.session_state["ai_client"].responses[:] = [critic_needs(ids)]
+    widget(app.button, "Generate AI Review").click().run()
+
+    assert not app.exception
+    assert any("No schedule problems were found" in s.value for s in app.success)
+    assert not any(e.value.startswith("Issue 1") for e in app.error)
+    assert not any("unsupported by the schedule" in w.value for w in app.warning)
+    assert any("set aside" in x.label for x in app.expander)

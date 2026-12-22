@@ -316,15 +316,25 @@ def render_ai_critic_report(run: object) -> None:
 
     st.markdown("### AI Review Findings")
     with st.container(border=True):
-        if critic_status == "no_change_needed":
-            st.success(summary)
-        else:
-            st.write(summary)
-
         issues = getattr(critic, "issues", ()) or ()
         if not isinstance(issues, (tuple, list)):
             st.error("The validated issue collection was unavailable.")
             return
+
+        # Claims the schedule evidence did not support (for example calling
+        # two pets' shared walk a conflict) are set aside, not shown as issues.
+        unsupported = set(getattr(run, "unsupported_issue_indices", ()) or ())
+        set_aside = [issue for i, issue in enumerate(issues) if i in unsupported]
+        issues = [issue for i, issue in enumerate(issues) if i not in unsupported]
+        if set_aside and not issues:
+            st.success("No schedule problems were found. Your plan looks good.")
+            _render_set_aside_claims(set_aside)
+            return
+
+        if critic_status == "no_change_needed":
+            st.success(summary)
+        else:
+            st.write(summary)
         if not issues:
             # When status is "no_change_needed" the summary above already
             # states this; a second identical success message is redundant.
@@ -369,6 +379,27 @@ def render_ai_critic_report(run: object) -> None:
 
             if index < len(issues):
                 st.divider()
+
+        if set_aside:
+            _render_set_aside_claims(set_aside)
+
+
+def _render_set_aside_claims(claims: list) -> None:
+    """Show AI claims that failed the evidence check, collapsed and neutral."""
+    with st.expander(f"AI concerns that were checked and set aside ({len(claims)})"):
+        st.caption(
+            "The AI raised these, but the schedule itself doesn't back them up "
+            "(for example, tasks you chose to do together are not a conflict). "
+            "Nothing was changed because of them."
+        )
+        for claim in claims:
+            st.caption(
+                "• " + _bounded_display_text(
+                    getattr(claim, "explanation", None),
+                    "No explanation was returned.",
+                    max_chars=500,
+                )
+            )
 
 
 # ── Phase 6.5: Render only deterministically validated changes ──────────────
@@ -812,6 +843,8 @@ def render_sentinel_state_summary(owner: Owner) -> None:
 
     for warning in getattr(run, "warnings", ()) or ():
         if isinstance(warning, str) and warning.strip():
+            if warning.startswith("The critic reported only issues unsupported"):
+                continue  # explained in the findings panel's set-aside section
             st.warning(warning.strip()[:1_000])
 
     if getattr(run, "snapshot", None) is not None:

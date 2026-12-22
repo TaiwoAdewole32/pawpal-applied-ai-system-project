@@ -24,7 +24,7 @@ from pawpal.snapshot import (
     schedule_snapshot_to_dict,
 )
 
-CRITIC_PROMPT_VERSION = "pawpal-critic-v1"
+CRITIC_PROMPT_VERSION = "pawpal-critic-v2-groups"
 
 PLAN_CRITIC_SYSTEM_PROMPT = """You are PawPal Sentinel's schedule critic.
 
@@ -35,6 +35,10 @@ Safety and grounding rules:
 - Use only the schedule facts, task IDs, deterministic evidence, and care-rule
   sections supplied in the payload.
 - Never invent a pet, task, task ID, time, conflict, rule, or owner preference.
+- Tasks that share the same non-empty group_id are done together on purpose
+  (for example one walk for two dogs). They are meant to share a time slot,
+  so never report them as conflicting with each other. Only the supplied
+  deterministic conflicts count as schedule conflicts.
 - Identify scheduling risks, not medical conditions.
 - Never provide diagnosis, dosage, treatment, or medication instructions.
 - Never recommend changing medication instructions or dosage.

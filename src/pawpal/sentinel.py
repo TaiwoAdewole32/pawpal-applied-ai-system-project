@@ -133,6 +133,9 @@ class AgentRun:
     validated_changes: tuple[ProposedChange, ...] = ()
     final_validation: ValidationResult | None = None
     warnings: tuple[str, ...] = ()
+    # Positions in critic_result.issues that the schedule evidence did not
+    # support. The UI sets these aside instead of presenting them as findings.
+    unsupported_issue_indices: tuple[int, ...] = ()
     # Stable identity for one review. Unlike id(run), it survives
     # dataclasses.replace() and is never reused for a different run.
     run_id: str = field(default_factory=lambda: uuid.uuid4().hex)
@@ -833,6 +836,7 @@ class PawPalSentinel:
                     WorkflowStatus.NO_REPAIR_NEEDED,
                     "No issue supported by the schedule evidence requires repair.",
                     critic_result=critic_result,
+                    unsupported_issue_indices=unsupported_issue_indices,
                 )
             return finish(
                 WorkflowStatus.INVALID_AI_OUTPUT,
@@ -841,6 +845,7 @@ class PawPalSentinel:
                     "claims; repair was stopped safely."
                 ),
                 critic_result=critic_result,
+                unsupported_issue_indices=unsupported_issue_indices,
             )
 
         # 8-13: One initial proposal plus at most one validator-guided revision.

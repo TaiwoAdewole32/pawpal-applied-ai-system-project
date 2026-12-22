@@ -20,7 +20,7 @@ PawPal Sentinel is an AI-assisted review layer on top of PawPal+'s deterministic
 ## 3. Model and prompt version
 
 - Model: `gemini-3.1-flash-lite` (`DEFAULT_MODEL_NAME`, `ai_client.py`), overridable via `PAWPAL_MODEL_NAME`.
-- Prompt version string logged on every run: `critic:pawpal-critic-v1|repair:pawpal-repair-v2-few-shot` (`CRITIC_PROMPT_VERSION` in `plan_critic.py`, `REPAIR_PROMPT_VERSION` in `repair_agent.py`).
+- Prompt version string logged on every run: `critic:pawpal-critic-v2-groups|repair:pawpal-repair-v2-few-shot` (`CRITIC_PROMPT_VERSION` in `agents/critic.py`, `REPAIR_PROMPT_VERSION` in `agents/repair.py`).
 
 ## 4. How AI was used during development
 
