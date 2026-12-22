@@ -36,6 +36,7 @@ class TaskSnapshot:
     recurrence: str
     due_date: str  # ISO date
     flexibility: str
+    group_id: str = ""  # shared by tasks done together; "" for a solo task
 
 
 @dataclass(frozen=True)
@@ -545,6 +546,7 @@ def task_snapshot_to_dict(task: TaskSnapshot) -> dict[str, object]:
         "recurrence": task.recurrence,
         "due_date": task.due_date,
         "flexibility": task.flexibility,
+        "group_id": task.group_id,
     }
 
 
@@ -580,6 +582,7 @@ def _task_to_snapshot(task) -> TaskSnapshot:
         recurrence=task.recurrence,
         due_date=task.dueDate.isoformat(),
         flexibility=task.flexibility.value,
+        group_id=task.groupId,
     )
 
 
@@ -605,6 +608,8 @@ def _compute_version(
                 task.flexibility,
             ]
         )
+        if task.group_id:  # solo tasks keep their pre-existing version hash
+            fields.append(f"group:{task.group_id}")
     stable_string = "|".join(fields)
     return hashlib.sha256(stable_string.encode("utf-8")).hexdigest()
 

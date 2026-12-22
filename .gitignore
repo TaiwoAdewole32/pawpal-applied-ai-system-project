@@ -12,3 +12,5 @@ htmlcov/
 dist/
 reports/ci_*.json
 reports/live_run.json
+.streamlit/secrets.toml
+.neon

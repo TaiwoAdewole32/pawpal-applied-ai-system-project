@@ -1,10 +1,13 @@
 import datetime
 import os
+import uuid
 import pandas as pd
 import streamlit as st
 from dotenv import dotenv_values, find_dotenv
 from pawpal.domain import CorruptDataError, Pet, Priority, Task, Owner, Flexibility, format_time, format_duration
+from pawpal.demo_data import SAMPLE_SPAN_MINUTES, add_sample_pets_and_tasks, can_add_samples
 from pawpal.persistence import backup_corrupt_file
+from pawpal.storage import FileStore, OwnerStore, SqlStore, StorageError
 from pawpal.ai.base import AIClient, AIConfigError
 from pawpal.ai.factory import create_ai_client
 from pawpal.sentinel import PawPalSentinel, WorkflowStatus, ApprovalStatus
@@ -589,7 +592,9 @@ def approve_pending_sentinel_review(owner: Owner) -> tuple[bool, str, str]:
         return False, "AI approval is unavailable because the AI client is not configured.", ApprovalStatus.FAILED.value
 
     try:
-        result = _new_sentinel(ai_client).approve(owner, run, data_file=DATA_FILE)
+        result = _new_sentinel(ai_client).approve(
+            owner, run, data_file=DATA_FILE, save=_save_current_owner
+        )
     except Exception as exc:
         return (
             False,
@@ -1009,8 +1014,16 @@ def task_detail_line(t: Task) -> str:
 
 def render_task_card(t: Task, owner: "Owner", key_prefix: str) -> None:
     """Render one queued task with guarded completion, deletion, and editing."""
+    partners = [
+        other for other in owner.scheduler.tasks
+        if t.is_together_with(other) and other.dueDate == t.dueDate
+    ]
     with st.container(border=True):
-        st.markdown(f"**{t.taskName}** ({t.taskType}) · {t.pet.name}")
+        together = (
+            f" · 🤝 together with {', '.join(p.pet.name for p in partners)}"
+            if partners else ""
+        )
+        st.markdown(f"**{t.taskName}** ({t.taskType}) · {t.pet.name}{together}")
 
         if t.completed:
             st.success(f"✅ Done — {task_detail_line(t)}")
@@ -1024,20 +1037,28 @@ def render_task_card(t: Task, owner: "Owner", key_prefix: str) -> None:
             if not t.completed and st.button(
                 "Mark Done", key=f"done_{key_prefix}_{t.taskId}"
             ):
+                # Completing a shared task completes it for every pet, so a
+                # failed save must undo the partners and their next occurrences too.
+                completing = [t] + owner.scheduler.partnersOf(t)
+                existing_ids = {task.taskId for task in owner.scheduler.tasks}
+
+                def _undo_completion() -> None:
+                    for task in completing:
+                        task.completed = False
+                    for task in list(owner.scheduler.tasks):
+                        if task.taskId not in existing_ids:
+                            owner.scheduler.removeTask(task)
+
                 next_task = None
                 try:
                     next_task = owner.scheduler.completeTask(t)
                     _invalidate_generated_schedule(owner)
                     clear_pending_sentinel_review()
                     if not _safe_save_owner(owner):
-                        t.completed = False
-                        if next_task is not None:
-                            owner.scheduler.removeTask(next_task)
+                        _undo_completion()
                         return
                 except (TypeError, ValueError) as exc:
-                    t.completed = False
-                    if next_task is not None:
-                        owner.scheduler.removeTask(next_task)
+                    _undo_completion()
                     st.error(f"The task could not be completed: {exc}")
                     return
 
@@ -1103,6 +1124,12 @@ def render_task_card(t: Task, owner: "Owner", key_prefix: str) -> None:
                 else 0
             )
             flexibility_options = ["Fixed", "Preferred", "Flexible"]
+            if partners and not t.completed:
+                st.caption(
+                    "Done together: changes to the time, duration, due date or "
+                    "recurrence also apply to "
+                    f"{', '.join(p.pet.name for p in partners)}."
+                )
             with st.form(key=f"edit_task_form_{key_prefix}_{t.taskId}"):
                 ecol1, ecol2 = st.columns(2)
                 with ecol1:
@@ -1191,16 +1218,30 @@ def render_task_card(t: Task, owner: "Owner", key_prefix: str) -> None:
                         dueDate=edit_due_date,
                         completed=t.completed,
                         notes=t.notes,
+                        groupId=t.groupId,
                     )
                 except (TypeError, ValueError) as exc:
                     st.error(f"The task could not be updated: {exc}")
                     return
 
+                # Tasks done together keep sharing one slot: timing changes
+                # apply to every pet's copy (names and priorities stay per pet).
+                shared_fields = ("preferredTime", "durationMinutes", "dueDate", "recurrence")
+                partner_backup = [
+                    (p, {f: getattr(p, f) for f in shared_fields})
+                    for p in owner.scheduler.partnersOf(t)
+                ]
                 owner.scheduler.editTask(updated_task)
+                for partner, _old in partner_backup:
+                    for field_name in shared_fields:
+                        partner.updateTask(field_name, getattr(updated_task, field_name))
                 _invalidate_generated_schedule(owner)
                 clear_pending_sentinel_review()
                 if not _safe_save_owner(owner):
                     owner.scheduler.editTask(t)
+                    for partner, old in partner_backup:
+                        for field_name, value in old.items():
+                            setattr(partner, field_name, value)
                     return
                 _flash_success(f"Task '{normalized_name}' updated.")
                 st.rerun()
@@ -1272,9 +1313,130 @@ def _render_missing_owner_guard() -> bool:
     return True
 
 
+# ── Storage and identity ─────────────────────────────────────────────────────
+# PAWPAL_STORAGE=file (default): one local profile in data.json, no sign-in.
+# PAWPAL_STORAGE=database: Sign in with Google; each user's data is a row in
+# the SQL database at DATABASE_URL (written to .env by `neon init`), or
+# PAWPAL_DATABASE_URL / [connections.pawpal_db] url in secrets, keyed by
+# the user's Google account ID.
+STORAGE_MODES = ("file", "database")
+LOCAL_USER_ID = "local"
+
+
+def _setting(name: str, default: str = "") -> str:
+    """Read a setting from the environment, then from top-level secrets.
+
+    Community Cloud exposes top-level secrets as environment variables, but a
+    local .streamlit/secrets.toml does not, so both are checked.
+    """
+    value = os.getenv(name)
+    if not value:
+        try:
+            value = st.secrets.get(name)
+        except Exception:  # no secrets file
+            value = None
+    return str(value).strip() if value else default
+
+
+def _storage_mode() -> str:
+    mode = _setting("PAWPAL_STORAGE", "file").lower() or "file"
+    if mode not in STORAGE_MODES:
+        st.error(f"PAWPAL_STORAGE must be one of {', '.join(STORAGE_MODES)} (got '{mode}').")
+        st.stop()
+    return mode
+
+
+def _database_url() -> str:
+    """The database URL, from the first of these that is set.
+
+    1. PAWPAL_DATABASE_URL: an explicit override.
+    2. DATABASE_URL: the standard variable `neon init` writes to .env.
+    3. [connections.pawpal_db] url in .streamlit/secrets.toml.
+    """
+    url = _setting("PAWPAL_DATABASE_URL") or _setting("DATABASE_URL")
+    if not url:
+        try:
+            url = st.secrets["connections"]["pawpal_db"]["url"]
+        except Exception:
+            url = None
+    if not url:
+        st.error(
+            "No database is configured. Set [connections.pawpal_db] url in "
+            ".streamlit/secrets.toml (see .streamlit/secrets.toml.example)."
+        )
+        st.stop()
+    return url
+
+
+@st.cache_resource
+def _get_sql_store(url: str) -> SqlStore:
+    """One shared store (and connection pool) per database URL.
+
+    Postgres connections always use *verified* TLS: a default SSL context
+    checks the server certificate and hostname. (pg8000's ``ssl_context=True``
+    shortcut encrypts but skips verification, so it is deliberately not used.)
+    """
+    import ssl
+
+    import sqlalchemy
+
+    kwargs: dict = {"pool_pre_ping": True}  # reconnect after Neon scales to zero
+    url = _normalize_database_url(url)
+    if url.startswith("postgresql+pg8000"):
+        kwargs["connect_args"] = {"ssl_context": ssl.create_default_context()}
+    return SqlStore(sqlalchemy.create_engine(url, **kwargs))
+
+
+def _normalize_database_url(url: str) -> str:
+    """Accept a Postgres URL exactly as Neon (or any host) displays it.
+
+    ``postgres://`` / ``postgresql://`` gain the pg8000 driver, and libpq-only
+    query options (``sslmode``, ``channel_binding``) that pg8000 rejects are
+    dropped; TLS is enforced through the verified SSL context instead.
+    """
+    from sqlalchemy.engine import make_url
+
+    parsed = make_url(url.replace("postgres://", "postgresql://", 1))
+    if parsed.drivername in ("postgresql", "postgresql+pg8000"):
+        query = {k: v for k, v in parsed.query.items() if k not in ("sslmode", "channel_binding")}
+        parsed = parsed.set(drivername="postgresql+pg8000", query=query)
+    return parsed.render_as_string(hide_password=False)
+
+
+def _store() -> OwnerStore:
+    if _storage_mode() == "database":
+        return _get_sql_store(_database_url())
+    return FileStore(DATA_FILE)
+
+
+def _signed_in() -> bool:
+    """True only for a verified sign-in.
+
+    Read with .get(): when [auth] isn't configured, st.user has no
+    is_logged_in attribute at all, and attribute access raises.
+    """
+    return st.user.get("is_logged_in", False) is True
+
+
+def _current_user_id() -> str:
+    """The signed-in user's stable account ID (never their email or name)."""
+    if _storage_mode() == "file":
+        return LOCAL_USER_ID
+    user_id = st.user.get("sub") if _signed_in() else None
+    if not isinstance(user_id, str) or not user_id:
+        st.error("Your sign-in didn't include an account ID. Please sign out and sign in again.")
+        st.stop()
+    return user_id
+
+
+def _save_current_owner(owner: Owner) -> None:
+    """Persist ``owner`` for the current user; raises on failure (used by approval)."""
+    _store().save(_current_user_id(), owner)
+
+
 def _safe_save_owner(owner: Owner) -> bool:
     try:
-        owner.save_to_json(DATA_FILE)
+        _save_current_owner(owner)
     except (OSError, TypeError, ValueError) as exc:
         st.error(
             "The latest changes could not be saved safely "
@@ -1373,11 +1535,14 @@ def render_owner_section() -> None:
             _invalidate_generated_schedule(owner)
             clear_pending_sentinel_review()
             if _safe_save_owner(owner):
-                st.success(
+                # Rerun so the sidebar (drawn before this handler) shows the
+                # saved owner right away instead of "No owner profile saved".
+                _flash_success(
                     f"Owner saved: {normalized_name}\n\n"
                     f"Availability: {format_time(start_time)} to {format_time(end_time)}\n\n"
                     f"Total available time: {format_duration(owner.getAvailableTime())}"
                 )
+                st.rerun()
             elif created_new_owner:
                 st.session_state.pop("owner", None)
             elif previous_owner_values is not None:
@@ -1401,6 +1566,34 @@ def render_owner_section() -> None:
             st.write(
                 f"Daily care time: {format_duration(current.getAvailableTime())}"
             )
+
+
+def _render_sample_data_offer(owner: Owner) -> None:
+    """Offer optional sample pets and tasks to try the app quickly."""
+    if not can_add_samples(owner):
+        st.caption(
+            f"Sample data needs at least {SAMPLE_SPAN_MINUTES} minutes of availability."
+        )
+        return
+    if st.button(
+        "Add sample pets and tasks",
+        key="add_sample_data",
+        help="Adds Mochi (dog) and Luna (cat) with a few tasks inside your "
+        "availability, including a medication/walk overlap for the AI to review.",
+    ):
+        try:
+            add_sample_pets_and_tasks(owner)
+        except ValueError as exc:
+            st.error(str(exc))
+            return
+        _invalidate_generated_schedule(owner)
+        clear_pending_sentinel_review()
+        if not _safe_save_owner(owner):
+            for pet in list(owner.pets):
+                owner.removePet(pet)
+            return
+        _flash_success("Sample pets and tasks added.")
+        st.rerun()
 
 
 def render_pet_section() -> None:
@@ -1464,7 +1657,8 @@ def render_pet_section() -> None:
                 _invalidate_generated_schedule(owner)
                 clear_pending_sentinel_review()
                 if _safe_save_owner(owner):
-                    st.success(f"Pet '{normalized_name}' added.")
+                    _flash_success(f"Pet '{normalized_name}' added.")
+                    st.rerun()  # refresh the sidebar's pet count
                 else:
                     owner.removePet(new_pet)
             except (TypeError, ValueError) as exc:
@@ -1473,6 +1667,7 @@ def render_pet_section() -> None:
     st.subheader("Saved Pets")
     if not owner.pets:
         st.info("No pets have been added yet.")
+        _render_sample_data_offer(owner)
         return
 
     species_options = ["Dog", "Cat", "Other"]
@@ -1715,6 +1910,21 @@ def render_task_section() -> None:
                 "Preferred time", datetime.time(8, 0), "add_task_time"
             )
             due_date = st.date_input("Due date", value=datetime.date.today())
+        together_ids: list[str] = []
+        if len(owner.pets) > 1:
+            together_ids = st.multiselect(
+                "Do together with (optional)",
+                options=list(pets_by_id),
+                format_func=lambda pet_id: pets_by_id[pet_id].name,
+                key="add_task_together",
+                placeholder="Choose other pets",
+                help=(
+                    "Pick other pets to do this task with at the same time, like "
+                    "walking two dogs together. Each pet gets the task, it takes "
+                    "your time only once, and the tasks stay together when moved "
+                    "or completed."
+                ),
+            )
         task_submitted = st.form_submit_button(
             "Add Task", width="stretch"
         )
@@ -1729,28 +1939,46 @@ def render_task_section() -> None:
         elif not _ends_same_day(preferred_time, int(duration)):
             st.error(_PAST_MIDNIGHT_MESSAGE)
         else:
+            # The chosen pet first, then any partners (choosing it twice is harmless).
+            task_pets = [selected_pet] + [
+                pets_by_id[pet_id] for pet_id in together_ids
+                if pet_id in pets_by_id and pet_id != selected_pet_id
+            ]
+            group_id = str(uuid.uuid4()) if len(task_pets) > 1 else ""
+            new_tasks: list[Task] = []
             try:
-                new_task = Task(
-                    taskName=normalized_name,
-                    taskType=normalized_type,
-                    durationMinutes=int(duration),
-                    priority=Priority(priority_str),
-                    pet=selected_pet,
-                    preferredTime=preferred_time,
-                    flexibility=Flexibility(flexibility_str.lower()),
-                    recurrence=recurrence.lower(),
-                    dueDate=due_date,
-                )
-                owner.scheduler.addTask(new_task)
+                for pet in task_pets:
+                    new_tasks.append(Task(
+                        taskName=normalized_name,
+                        taskType=normalized_type,
+                        durationMinutes=int(duration),
+                        priority=Priority(priority_str),
+                        pet=pet,
+                        preferredTime=preferred_time,
+                        flexibility=Flexibility(flexibility_str.lower()),
+                        recurrence=recurrence.lower(),
+                        dueDate=due_date,
+                        groupId=group_id,
+                    ))
+                for new_task in new_tasks:
+                    owner.scheduler.addTask(new_task)
                 _invalidate_generated_schedule(owner)
                 clear_pending_sentinel_review()
                 if _safe_save_owner(owner):
-                    st.success(
-                        f"Task '{normalized_name}' added as "
-                        f"{flexibility_badge(new_task.flexibility)}."
+                    together = (
+                        f" for {' + '.join(p.name for p in task_pets)}, done together,"
+                        if group_id else ""
                     )
+                    _flash_success(
+                        f"Task '{normalized_name}'{together} added as "
+                        f"{flexibility_badge(new_tasks[0].flexibility)}."
+                    )
+                    # A pairing is chosen per task; don't carry it to the next one.
+                    st.session_state.pop("add_task_together", None)
+                    st.rerun()  # refresh the sidebar's task count
                 else:
-                    owner.scheduler.removeTask(new_task)
+                    for new_task in new_tasks:
+                        owner.scheduler.removeTask(new_task)
             except (TypeError, ValueError) as exc:
                 st.error(f"The task could not be added: {exc}")
 
@@ -1799,19 +2027,30 @@ def render_task_section() -> None:
 
 def _schedule_grid_rows(tasks: list[Task]) -> list[dict[str, str]]:
     """Build one display row per task for the daily-plan grid, notes included
-    only when the task actually has any."""
+    only when the task actually has any. Tasks done together share one row
+    listing every pet, since the owner does them as a single activity."""
     rows = []
+    pets_by_slot: dict[tuple, list[str]] = {}
     for task in tasks:
+        if task.groupId:
+            slot = (task.groupId, task.dueDate, task.preferredTime)
+            if slot in pets_by_slot:
+                pets_by_slot[slot].append(task.pet.name)
+                continue
+            pets_by_slot[slot] = [task.pet.name]
         row = {
             "Time": format_time(task.preferredTime),
             "Task": task.taskName,
-            "Pet": task.pet.name,
+            "Pet": pets_by_slot[slot] if task.groupId else task.pet.name,
             "Duration": format_duration(task.durationMinutes),
             "Priority": priority_badge(task.priority),
             "Flexibility": flexibility_badge(task.flexibility),
             "Notes": task.notes if task.notes else "",
         }
         rows.append(row)
+    for row in rows:
+        if isinstance(row["Pet"], list):  # the shared list is complete now
+            row["Pet"] = " + ".join(row["Pet"])
     return rows
 
 
@@ -1826,7 +2065,7 @@ def render_current_schedule(owner: Owner) -> None:
     if not scheduler.dailyPlan:
         st.info("No tasks were scheduled for the current day.")
     else:
-        total_minutes = sum(task.durationMinutes for task in scheduler.dailyPlan)
+        total_minutes = scheduler.plannedMinutes()  # shared tasks count once
         st.success(
             f"{len(scheduler.dailyPlan)} task(s) scheduled. "
             f"{format_duration(total_minutes)} of "
@@ -2024,6 +2263,11 @@ def _render_page_chrome() -> None:
             border-color: #1b5e20 !important;
             color: #ffffff !important;
         }
+        /* Disabled primary buttons must look disabled despite the green above. */
+        button[kind="primary"]:disabled {
+            opacity: 0.45 !important;
+            cursor: not-allowed !important;
+        }
 
         /* Sidebar: fixed width. Streamlit always attaches a drag handle to the
            sidebar edge; hide it and disable its hit area so the width can't be
@@ -2151,7 +2395,29 @@ def _init_ai_client_state() -> None:
 
 
 def _load_owner_into_session() -> None:
-    """Load the saved owner once per session; back up an unreadable file instead of overwriting it."""
+    """Load the current user's saved owner once per session."""
+    if "owner" in st.session_state:
+        return
+    if _storage_mode() == "database":
+        try:
+            loaded = _store().load(_current_user_id())
+        except CorruptDataError:
+            st.error(
+                "Your saved data couldn't be read, so you're starting with an empty "
+                "profile. Saving will replace the unreadable data."
+            )
+            loaded = None
+        except StorageError as exc:
+            st.error(f"{exc} Please refresh the page to try again.")
+            st.stop()
+        if isinstance(loaded, Owner):
+            st.session_state.owner = loaded
+        return
+    _load_owner_from_file()
+
+
+def _load_owner_from_file() -> None:
+    """File mode: back up an unreadable data.json instead of overwriting it."""
     if "owner" not in st.session_state:
         try:
             data_mtime = os.path.getmtime(DATA_FILE)
@@ -2198,11 +2464,90 @@ def _render_sidebar() -> str:
             st.caption("No owner profile saved")
         else:
             st.markdown(f"**Owner:** {sidebar_owner.name}")
+            # Markdown joins a single "\n" into a space; two trailing spaces
+            # before it make a real line break.
             st.caption(
-                f"{len(sidebar_owner.pets)} pet(s) · "
+                f"{len(sidebar_owner.pets)} pet(s)  \n"
                 f"{len(sidebar_owner.scheduler.tasks)} task(s)"
             )
+        if _storage_mode() == "database":
+            _render_account_controls()
     return active_section
+
+
+def _render_account_controls() -> None:
+    """Signed-in user, sign out, and permanent data deletion (database mode)."""
+    st.divider()
+    display_name = st.user.get("name") or st.user.get("email") or "your account"
+    st.caption(f"Signed in as {display_name}")
+    st.button("Sign out", key="sign_out", width="stretch", on_click=st.logout)
+    with st.expander("Delete my data"):
+        st.caption(
+            "Permanently deletes your owner profile, pets and tasks from PawPal. "
+            "This can't be undone."
+        )
+        confirmed = st.checkbox("I understand", key="confirm_delete_my_data")
+        if st.button(
+            "Delete my data",
+            key="delete_my_data",
+            type="primary",
+            disabled=not confirmed,
+            width="stretch",
+        ):
+            try:
+                _store().delete(_current_user_id())
+            except StorageError as exc:
+                st.error(str(exc))
+                return
+            st.session_state.pop("owner", None)
+            st.session_state.pop("confirm_delete_my_data", None)
+            clear_pending_sentinel_review()
+            _flash_success("Your data was deleted.")
+            st.rerun()
+
+
+def _render_sign_in_gate() -> bool:
+    """Database mode: True when signed in; otherwise show the welcome screen."""
+    if _signed_in():
+        return True
+    st.header("Welcome")
+    st.write(
+        "PawPal+ plans your pets' daily care and uses an AI reviewer to suggest "
+        "fixes for schedule conflicts. Every suggestion passes safety checks and "
+        "waits for your approval before anything changes."
+    )
+    st.write(
+        "Sign in so your pets and schedule are saved privately to your account "
+        "and are there when you come back."
+    )
+    provider = _setting("PAWPAL_AUTH_PROVIDER", "google")
+    configured = _auth_configured(provider)
+    if not configured:
+        st.error(
+            "Sign-in isn't set up yet. Add an [auth] section with "
+            f"[auth.{provider}] to .streamlit/secrets.toml (see "
+            ".streamlit/secrets.toml.example)."
+        )
+    st.button(
+        "Sign in with Google",
+        type="primary",
+        on_click=st.login,
+        args=(provider,),
+        disabled=not configured,
+    )
+    return False
+
+
+def _auth_configured(provider: str) -> bool:
+    """True when secrets contain the [auth] settings st.login needs."""
+    try:
+        auth = st.secrets.get("auth")
+    except Exception:  # no secrets file at all
+        return False
+    if not auth or not auth.get("redirect_uri") or not auth.get("cookie_secret"):
+        return False
+    section = auth.get(provider) or {}
+    return bool(section.get("client_id") and section.get("client_secret"))
 
 
 def main() -> None:
@@ -2215,6 +2560,8 @@ def main() -> None:
     """
     _load_env_file()
     _render_page_chrome()
+    if _storage_mode() == "database" and not _render_sign_in_gate():
+        return
     _init_ai_client_state()
     initialize_sentinel_state()
     _load_owner_into_session()

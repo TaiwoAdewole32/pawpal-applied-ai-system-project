@@ -202,6 +202,10 @@ class Task:
     completed: bool = False
     notes: str = ""
     taskId: str = dc_field(default_factory=lambda: str(uuid.uuid4()))
+    # Tasks sharing a non-empty groupId are done together (e.g. walking two
+    # dogs at once): one per pet, same time and duration, so they never
+    # conflict with each other and use the owner's time only once.
+    groupId: str = ""
 
     def __eq__(self, other: object) -> bool:
         # Same cyclic-reference reasoning as Pet.__eq__ (Task.pet <-> Pet.tasks):
@@ -247,6 +251,7 @@ class Task:
             "completed": self.completed,
             "notes": self.notes,
             "flexibility": self.flexibility.value,
+            "groupId": self.groupId,
         }
 
     @staticmethod
@@ -265,7 +270,12 @@ class Task:
             completed=data.get("completed", False),
             notes=data.get("notes", ""),
             flexibility=data.get("flexibility"),
+            groupId=data.get("groupId") or "",
         )
+
+    def is_together_with(self, other: Task) -> bool:
+        """True when both tasks belong to the same do-together group."""
+        return bool(self.groupId) and self.groupId == other.groupId and self is not other
 
     _RECURRENCE_DELTAS = {
         "daily": timedelta(days=1),
@@ -289,6 +299,7 @@ class Task:
             dueDate=self.dueDate + delta,
             notes=self.notes,
             flexibility=self.flexibility,
+            groupId=self.groupId,  # the next occurrences stay together too
         )
 
     def getTaskSummary(self) -> str:
@@ -380,15 +391,23 @@ class Scheduler:
                 + timedelta(minutes=self.timeAvailable)
             )
 
+        # A do-together group is one activity for the owner: once a member is
+        # planned at a time, partners at that same slot cost no extra minutes.
+        planned_group_slots: set[tuple[str, Date, Time]] = set()
         for task in sorted_tasks:
             in_window = (
                 self._fits_window(task, today, window_end)
                 if self.startTime is not None
                 else True
             )
-            if task.durationMinutes <= remaining and in_window:
+            slot = (task.groupId, task.dueDate, task.preferredTime)
+            shared = bool(task.groupId) and slot in planned_group_slots
+            cost = 0 if shared else task.durationMinutes
+            if cost <= remaining and in_window:
                 self.dailyPlan.append(task)
-                remaining -= task.durationMinutes
+                remaining -= cost
+                if task.groupId:
+                    planned_group_slots.add(slot)
             else:
                 self.unscheduledTasks.append(task)
 
@@ -433,27 +452,47 @@ class Scheduler:
             result = [t for t in result if t.pet.name.lower() == petName.lower()]
         return result
 
+    def partnersOf(self, task: Task) -> list[Task]:
+        """Pending tasks done together with ``task`` on the same day (excluding it)."""
+        return [
+            other for other in self.tasks
+            if task.is_together_with(other)
+            and not other.completed
+            and other.dueDate == task.dueDate
+        ]
+
     def completeTask(self, task: Task) -> Optional[Task]:
-        """Mark a task complete and auto-register its next occurrence if it is recurring."""
+        """Mark a task complete and auto-register its next occurrence if it is recurring.
+
+        Tasks done together are completed together: finishing the shared walk
+        finishes it for every pet in the group.
+        """
         if task.completed:
             return None
+        partners = self.partnersOf(task)
         task.markComplete()
         next_task = task._spawn_next()
         if next_task is not None:
             self.addTask(next_task)
+        for partner in partners:
+            partner.markComplete()
+            partner_next = partner._spawn_next()
+            if partner_next is not None:
+                self.addTask(partner_next)
         return next_task
 
     def _overlapping_pairs(self) -> list[tuple[Task, Task]]:
         """Every pair of pending tasks on the same due date whose windows overlap.
 
         Tasks on different dates (e.g. tomorrow's recurring occurrence) can never
-        conflict, so they are not compared.
+        conflict, so they are not compared. Tasks done together are meant to
+        share their time slot, so they never conflict with each other.
         """
         pending = [task for task in self.tasks if not task.completed]
         pairs: list[tuple[Task, Task]] = []
         for i, task_a in enumerate(pending):
             for task_b in pending[i + 1:]:
-                if task_a.dueDate != task_b.dueDate:
+                if task_a.dueDate != task_b.dueDate or task_a.is_together_with(task_b):
                     continue
                 if intervals_overlap(
                     minutes_since_midnight(task_a.preferredTime), task_a.durationMinutes,
@@ -492,12 +531,25 @@ class Scheduler:
             )
         return warnings
 
+    def plannedMinutes(self) -> int:
+        """Owner minutes the daily plan uses; a do-together slot counts once."""
+        seen: set[tuple[str, Date, Time]] = set()
+        total = 0
+        for task in self.dailyPlan:
+            if task.groupId:
+                slot = (task.groupId, task.dueDate, task.preferredTime)
+                if slot in seen:
+                    continue
+                seen.add(slot)
+            total += task.durationMinutes
+        return total
+
     def explainPlan(self) -> str:
         """Return a daily plan grouped by pet, including unscheduled tasks."""
         if not self.planGenerated:
             return "No plan has been generated yet. Click \"Generate Schedule\" to create one."
 
-        total_minutes = sum(task.durationMinutes for task in self.dailyPlan)
+        total_minutes = self.plannedMinutes()
 
         if self.ownerName:
             heading = f"Daily plan for {self.ownerName}'s pets"
@@ -526,8 +578,10 @@ class Scheduler:
         for pet_key, pet_tasks in tasks_by_pet.items():
             lines.append(f"\n{pet_labels[pet_key]}:")
             for task in sorted(pet_tasks, key=lambda t: t.preferredTime):
+                partners = [p.pet.name for p in self.dailyPlan if task.is_together_with(p)]
+                together = f" together with {', '.join(partners)}" if partners else ""
                 lines.append(
-                    f"  {format_time(task.preferredTime)} -> {task.taskName} "
+                    f"  {format_time(task.preferredTime)} -> {task.taskName}{together} "
                     f"({task.durationMinutes} min) "
                     f"[priority: {task.priority.value}]"
                 )
@@ -627,14 +681,15 @@ class Owner:
         try:
             with open(filepath, "r", encoding="utf-8") as f:
                 data = json.load(f)
-            return Owner._from_dict(data)
+            return Owner.from_dict(data)
         except (json.JSONDecodeError, OSError, KeyError, TypeError, ValueError, AttributeError) as exc:
             raise CorruptDataError(
                 f"{filepath} could not be loaded ({type(exc).__name__})."
             ) from exc
 
     @staticmethod
-    def _from_dict(data: dict[str, Any]) -> Owner:
+    def from_dict(data: dict[str, Any]) -> Owner:
+        """Rebuild an Owner from the shape produced by ``to_dict``."""
         owner = Owner(
             name=data["name"],
             startTime=Time.fromisoformat(data["startTime"]),

@@ -14,7 +14,7 @@ import os
 import re
 from dataclasses import dataclass, replace
 from datetime import datetime
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 from pawpal._util import hhmm_to_minutes, intervals_overlap
 from pawpal.domain import FIXED_TASK_TYPES, Owner
@@ -47,14 +47,17 @@ def find_conflicts(tasks: tuple[TaskSnapshot, ...]) -> list[Conflict]:
 
     Shares Scheduler's overlap rule (``intervals_overlap``) and, like it, only
     compares tasks with the same due date, so a future recurring occurrence
-    can never be reported as conflicting with today's plan. Works on
-    snapshots so it never touches Scheduler.tasks.
+    can never be reported as conflicting with today's plan. Tasks done
+    together (same non-empty group_id) share their slot by design and are
+    never a conflict. Works on snapshots so it never touches Scheduler.tasks.
     """
     conflicts: list[Conflict] = []
     for i, task_a in enumerate(tasks):
         start_a = hhmm_to_minutes(task_a.preferred_time)
         for task_b in tasks[i + 1:]:
             if task_a.due_date != task_b.due_date:
+                continue
+            if task_a.group_id and task_a.group_id == task_b.group_id:
                 continue
             if intervals_overlap(
                 start_a, task_a.duration_minutes,
@@ -93,6 +96,7 @@ def _validate_apply_inputs(
     snapshot_version: object,
     validated_changes: object,
     data_file: object,
+    save: object = None,
 ) -> tuple[ProposedChange, ...]:
     """Validate the approval boundary before rebuilding or mutating anything."""
     if not isinstance(owner, Owner):
@@ -112,7 +116,10 @@ def _validate_apply_inputs(
                 f"validated_changes[{index}] must be a ProposedChange, "
                 f"got {type(change).__name__}."
             )
-    if not isinstance(data_file, (str, os.PathLike)) or not os.fspath(data_file).strip():
+    if save is not None:
+        if not callable(save):
+            raise TypeError("save must be callable as save(owner).")
+    elif not isinstance(data_file, (str, os.PathLike)) or not os.fspath(data_file).strip():
         raise ValueError("data_file must be a non-empty string or path-like value.")
     return normalized
 
@@ -127,11 +134,23 @@ def _atomic_save_owner(owner: Owner, data_file: str | os.PathLike[str]) -> None:
         ) from None
 
 
+def _save_with(save: Callable[[Owner], None], owner: Owner) -> None:
+    """Persist through a caller-supplied store, mapping failures like the file path."""
+    try:
+        save(owner)
+    except (OSError, TypeError, ValueError) as exc:
+        raise PersistenceApplyError(
+            f"Approved changes could not be saved safely ({type(exc).__name__})."
+        ) from None
+
+
 def apply_approved_changes(
     owner: Owner,
     snapshot_version: str,
     validated_changes: Sequence[ProposedChange],
     data_file: str | os.PathLike[str] = "data.json",
+    *,
+    save: Callable[[Owner], None] | None = None,
 ) -> None:
     """Revalidate, atomically apply time-only moves, and persist or roll back.
 
@@ -139,9 +158,13 @@ def apply_approved_changes(
     current snapshot, rejects stale or invalid proposals, prepares every task
     lookup and parsed time before mutation, changes only ``preferredTime``, and
     rolls all live task times back if either mutation or persistence fails.
+
+    Persistence goes to ``data_file`` by default, or through ``save(owner)``
+    when given (for example a per-user database store). Either way a failed
+    save raises ``PersistenceApplyError`` after the rollback.
     """
     normalized_changes = _validate_apply_inputs(
-        owner, snapshot_version, validated_changes, data_file
+        owner, snapshot_version, validated_changes, data_file, save
     )
 
     current_snapshot = build_schedule_snapshot(owner)
@@ -178,7 +201,10 @@ def apply_approved_changes(
     try:
         for task, _original_time, new_time in prepared:
             task.updateTask("preferredTime", new_time)
-        _atomic_save_owner(owner, data_file)
+        if save is None:
+            _atomic_save_owner(owner, data_file)
+        else:
+            _save_with(save, owner)
     except Exception:
         # Direct assignment avoids any custom update hook failing during rollback.
         for task, original_time, _new_time in prepared:
@@ -385,6 +411,31 @@ class ScheduleValidator:
                 f"tasks '{c.task_id_a}' and '{c.task_id_b}'."
             )
         no_new_conflicts = not new_conflicts
+
+        # --- Do-together groups stay together ---
+        # Members that shared a slot in the reviewed schedule must still share
+        # one afterwards: moving only one dog's walk would split the walk.
+        # Reported as a new conflict so the existing check set is unchanged.
+        reviewed_slots: dict[tuple[str, str], set[str]] = {}
+        candidate_slots: dict[tuple[str, str], set[str]] = {}
+        for task in snapshot.tasks:
+            if task.group_id:
+                key = (task.group_id, task.due_date)
+                reviewed_slots.setdefault(key, set()).add(task.preferred_time)
+                candidate_slots.setdefault(key, set()).add(
+                    candidate_tasks_by_id[task.task_id].preferred_time
+                )
+        for key, times in candidate_slots.items():
+            if len(reviewed_slots[key]) == 1 and len(times) > 1:
+                names = sorted(
+                    t.task_id for t in snapshot.tasks
+                    if (t.group_id, t.due_date) == key
+                )
+                errors.append(
+                    "Proposed changes would split tasks that are done together "
+                    f"({', '.join(names)}); move all of them to the same time or none."
+                )
+                no_new_conflicts = False
 
         checks.update({
             "task_ids_known": task_ids_known,

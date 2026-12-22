@@ -277,6 +277,7 @@ def test_diverse_owner_pet_and_task_profiles_round_trip(
         "recurrence",
         "due_date",
         "flexibility",
+        "group_id",
     }
     assert "foodType" not in task_payload
     assert "medication" not in task_payload

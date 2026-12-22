@@ -459,9 +459,14 @@ class PawPalSentinel:
         run: AgentRun,
         *,
         data_file: object = "data.json",
+        save: Callable[[Owner], None] | None = None,
     ) -> ApprovalResult:
-        """Revalidate, apply time-only moves, persist, and log the approval."""
-        result = self._approve_unlogged(owner, run, data_file=data_file)
+        """Revalidate, apply time-only moves, persist, and log the approval.
+
+        ``save(owner)`` replaces the file write when given, e.g. a per-user
+        database store; the rollback-on-failure guarantee is unchanged.
+        """
+        result = self._approve_unlogged(owner, run, data_file=data_file, save=save)
         return self._finalize_decision(run, result)
 
     def _approve_unlogged(
@@ -470,6 +475,7 @@ class PawPalSentinel:
         run: AgentRun,
         *,
         data_file: object,
+        save: Callable[[Owner], None] | None = None,
     ) -> ApprovalResult:
         if not isinstance(owner, Owner):
             return ApprovalResult(
@@ -562,6 +568,7 @@ class PawPalSentinel:
                 run.snapshot.version,
                 approved_changes,
                 data_file=data_file,
+                save=save,
             )
         except StaleScheduleError as exc:
             return ApprovalResult(

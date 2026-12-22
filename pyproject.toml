@@ -5,7 +5,13 @@ description = "PawPal Sentinel: a pet-care scheduler with a provider-agnostic AI
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
-    "streamlit>=1.60.0",
+    # [auth] adds Authlib for st.login (Sign in with Google).
+    "streamlit[auth]>=1.60.0",
+    # Per-user storage: SQLAlchemy for st.connection(type="sql") and pg8000, a
+    # pure-Python Postgres driver (no compiled DLLs, so it runs on locked-down
+    # Windows machines as well as Linux hosts).
+    "sqlalchemy>=2.0",
+    "pg8000>=1.31",
     "pandas>=3.0.5",
     "python-dotenv>=1.2.2",
     "anthropic>=2.24.0",

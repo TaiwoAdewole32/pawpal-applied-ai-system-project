@@ -241,6 +241,7 @@ def test_phase53_revision_payload_contains_only_allowed_original_context(tmp_pat
         "recurrence",
         "due_date",
         "flexibility",
+        "group_id",
     }
     serialized = json.dumps(revision_payload)
     assert "notes" not in serialized
