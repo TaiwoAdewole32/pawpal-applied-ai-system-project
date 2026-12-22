@@ -1,25 +1,29 @@
-"""AI client boundary and defensive JSON parsing for PawPal Sentinel.
+"""Provider-neutral AI client boundary and defensive JSON parsing.
 
-This module is the only project module allowed to talk to the Gemini SDK.
-It also owns the raw model-response parser used by both the plan critic and
-repair agent. Centralizing parsing prevents the two AI components from
-silently accepting different output formats.
+Every provider client (``pawpal.ai.anthropic_client``, ``pawpal.ai.gemini``)
+implements the ``AIClient`` protocol defined here and shares the same
+guardrails:
 
-The Gemini dependency is imported lazily inside ``GeminiAIClient.__init__``.
-Importing PawPal+ or Streamlit therefore remains safe when AI configuration
-or the optional SDK is unavailable.
+* prompts are serialized by ``serialize_prompt_payload`` which refuses
+  non-JSON data and refuses to send the API key anywhere in a prompt;
+* SDK failures are converted by ``safe_request_error`` into short,
+  credential-free messages;
+* raw model output is accepted only through ``parse_model_json_object``.
+
+Centralizing these prevents the agents (and the providers) from silently
+accepting different formats or leaking different details. Provider SDKs are
+imported lazily inside each client's ``__init__`` so importing PawPal never
+requires AI configuration.
 """
 
 from __future__ import annotations
 
 import json
 import math
-import os
 import re
-from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any, Protocol
 
-DEFAULT_MODEL_NAME = "gemini-3.1-flash-lite"
 MAX_MODEL_RESPONSE_CHARS = 100_000
 MAX_JSON_DEPTH = 30
 MAX_JSON_NODES = 10_000
@@ -31,28 +35,27 @@ _JSON_FENCE_PATTERN = re.compile(
     flags=re.IGNORECASE,
 )
 
-# Gemini API model identifiers use the ``gemini-...`` family.  The SDK also
-# accepts a leading ``models/`` prefix, which we normalize away so logs and UI
-# messages use one consistent form.
-_MODEL_ID_PATTERN = re.compile(r"^gemini-[a-z0-9][a-z0-9._-]*$", re.IGNORECASE)
-
-
-def _select_model_name(
+def select_model_name(
     explicit_model: str | None,
     environment_model: object,
+    *,
+    pattern: re.Pattern[str],
+    default: str,
+    provider_label: str,
+    strip_prefix: str | None = None,
 ) -> tuple[str, str | None]:
-    """Return a valid Gemini model ID and an optional configuration warning.
+    """Return a valid model ID for one provider and an optional configuration warning.
 
     An explicitly supplied model is a programmer-controlled value, so an
-    invalid value raises immediately.  An invalid environment value is treated
+    invalid value raises immediately. An invalid environment value is treated
     as recoverable configuration drift: the client falls back to the known
-    project default and exposes a warning for Streamlit to display.  This keeps
-    normal PawPal+ usable and prevents a malformed model label from reaching the
-    SDK as a 400 request.
+    project default and exposes a warning for Streamlit to display. This keeps
+    normal PawPal+ usable and prevents a malformed model label from reaching
+    the SDK as a 400 request.
     """
     if explicit_model is not None:
         if not isinstance(explicit_model, str) or not explicit_model.strip():
-            raise AIConfigError("model_name must be a non-empty Gemini model ID.")
+            raise AIConfigError(f"model_name must be a non-empty {provider_label} model ID.")
         candidate = explicit_model.strip()
         source = "explicit"
     else:
@@ -60,32 +63,34 @@ def _select_model_name(
         source = "environment"
 
     if not candidate:
-        return DEFAULT_MODEL_NAME, None
+        return default, None
 
     normalized = candidate
-    if normalized.lower().startswith("models/"):
-        normalized = normalized[7:]
+    if strip_prefix and normalized.lower().startswith(strip_prefix):
+        normalized = normalized[len(strip_prefix):]
 
-    if _MODEL_ID_PATTERN.fullmatch(normalized):
+    if pattern.fullmatch(normalized):
         return normalized.lower(), None
 
     if source == "explicit":
         raise AIConfigError(
-            "model_name must be a Gemini model ID such as "
-            f"'{DEFAULT_MODEL_NAME}'."
+            f"model_name must be a {provider_label} model ID such as '{default}'."
         )
 
     return (
-        DEFAULT_MODEL_NAME,
-        "PAWPAL_MODEL_NAME was not a valid Gemini model ID, so PawPal Sentinel "
-        f"is using the safe default '{DEFAULT_MODEL_NAME}'.",
+        default,
+        f"PAWPAL_MODEL_NAME was not a valid {provider_label} model ID, so PawPal "
+        f"Sentinel is using the safe default '{default}'.",
     )
 
 
-def _safe_request_error(
+def safe_request_error(
     exc: Exception,
     *,
     secret: str | None = None,
+    provider_label: str = "AI",
+    key_env_var: str = "API key",
+    default_model: str = "",
 ) -> str:
     """Classify an SDK failure while removing any exposed credential.
 
@@ -111,9 +116,10 @@ def _safe_request_error(
     elif "unexpected model name format" in normalized_text or (
         "invalid_argument" in normalized_text and "model" in normalized_text
     ):
+        example = f" such as '{default_model}'" if default_model else ""
         message = (
-            "The configured Gemini model name is invalid. Set PAWPAL_MODEL_NAME "
-            f"to a model ID such as '{DEFAULT_MODEL_NAME}', or leave it blank "
+            f"The configured {provider_label} model name is invalid. Set "
+            f"PAWPAL_MODEL_NAME to a model ID{example}, or leave it blank "
             "to use the default."
         )
     elif any(
@@ -127,7 +133,7 @@ def _safe_request_error(
     ):
         message = (
             "The AI request was not authorized. "
-            "Verify the Gemini API key and model access."
+            f"Verify {key_env_var} and {provider_label} model access."
         )
     elif any(
         token in normalized_text
@@ -155,9 +161,81 @@ class AIResponseParseError(ValueError):
 
 
 class AIClient(Protocol):
-    def generate_json(self, system_prompt: str, user_payload: dict) -> object:
-        """Return a raw JSON-like response for strict parsing by the caller."""
+    """Anything that can turn (system prompt, JSON payload) into raw JSON output."""
+
+    def generate_json(
+        self,
+        system_prompt: str,
+        user_payload: dict,
+        *,
+        json_schema: dict[str, Any] | None = None,
+    ) -> object:
+        """Return a raw JSON-like response for strict parsing by the caller.
+
+        ``json_schema`` asks the provider for native structured output in that
+        shape. Clients that cannot enforce it may ignore it; callers always
+        re-validate the result locally either way.
+        """
         ...
+
+
+@dataclass(frozen=True)
+class CallMetadata:
+    """Observability record for one provider call (never contains prompt text)."""
+
+    provider: str
+    model: str
+    latency_ms: int
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    request_id: str | None = None
+    stop_reason: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "provider": self.provider,
+            "model": self.model,
+            "latency_ms": self.latency_ms,
+            "input_tokens": self.input_tokens,
+            "output_tokens": self.output_tokens,
+            "request_id": self.request_id,
+            "stop_reason": self.stop_reason,
+        }
+
+
+def serialize_prompt_payload(
+    system_prompt: object,
+    user_payload: object,
+    *,
+    secret: str | None,
+) -> str:
+    """Validate a prompt pair and return the compact JSON payload text.
+
+    Shared by every provider so they all enforce the same contract: a
+    non-empty system prompt, a JSON-serializable dict payload with finite
+    numbers, and the API key never present in either.
+    """
+    if not isinstance(system_prompt, str) or not system_prompt.strip():
+        raise ValueError("system_prompt must be a non-empty string.")
+    if not isinstance(user_payload, dict):
+        raise TypeError("user_payload must be a dictionary.")
+
+    try:
+        payload_text = json.dumps(
+            user_payload,
+            ensure_ascii=False,
+            allow_nan=False,
+            separators=(",", ":"),
+        )
+    except (TypeError, ValueError):
+        raise ValueError(
+            "user_payload must contain only JSON-serializable finite values."
+        ) from None
+
+    # Defense in depth for the explicit secret-handling contract.
+    if secret and (secret in system_prompt or secret in payload_text):
+        raise ValueError("The API key must never be included in an AI prompt payload.")
+    return payload_text
 
 
 def _redact_secret(text: str, secret: str | None) -> str:
@@ -303,83 +381,6 @@ def parse_model_json_object(raw_response: object) -> dict[str, Any]:
     return parsed
 
 
-class GeminiAIClient:
-    """Production ``AIClient`` backed by the Gemini SDK."""
-
-    def __init__(self, api_key: str | None = None, model_name: str | None = None):
-        api_key = api_key or os.getenv("GEMINI_API_KEY")
-        if not api_key:
-            raise AIConfigError(
-                "Missing GEMINI_API_KEY environment variable. "
-                "Set it in your shell or .env file to enable AI review features."
-            )
-
-        try:
-            from google import genai
-        except (ImportError, ModuleNotFoundError):
-            raise AIConfigError(
-                "The google-genai package is not installed. "
-                "Run 'pip install -r requirements.txt' to enable AI review features."
-            ) from None
-
-        self._api_key = api_key
-        self.model_name, self.configuration_warning = _select_model_name(
-            model_name,
-            os.getenv("PAWPAL_MODEL_NAME"),
-        )
-
-        try:
-            self.client = genai.Client(api_key=api_key)
-        except Exception as exc:
-            # Do not echo raw SDK setup text because some clients include
-            # headers or request details in exception messages.
-            raise AIConfigError(
-                f"AI client setup failed safely ({type(exc).__name__})."
-            ) from None
-
-    def generate_json(self, system_prompt: str, user_payload: dict) -> dict[str, Any]:
-        """Call Gemini and return one defensively parsed JSON object."""
-        if not isinstance(system_prompt, str) or not system_prompt.strip():
-            raise ValueError("system_prompt must be a non-empty string.")
-        if not isinstance(user_payload, dict):
-            raise TypeError("user_payload must be a dictionary.")
-
-        try:
-            payload_text = json.dumps(
-                user_payload,
-                ensure_ascii=False,
-                allow_nan=False,
-                separators=(",", ":"),
-            )
-        except (TypeError, ValueError):
-            raise ValueError(
-                "user_payload must contain only JSON-serializable finite values."
-            ) from None
-
-        # Defense in depth for the explicit secret-handling contract.
-        if self._api_key in system_prompt or self._api_key in payload_text:
-            raise ValueError("The API key must never be included in an AI prompt payload.")
-
-        prompt = f"{system_prompt.strip()}\n\n{payload_text}"
-
-        try:
-            response = self.client.models.generate_content(
-                model=self.model_name,
-                contents=prompt,
-            )
-            raw_text = getattr(response, "text", None)
-        except Exception as exc:
-            # Classification uses only a sanitized copy of the exception text.
-            # The literal API key and raw SDK payload never reach Streamlit or logs.
-            raise AIConfigError(
-                _safe_request_error(exc, secret=self._api_key)
-            ) from None
-
-        # Keep malformed model output distinct from configuration/network errors
-        # so the Phase 5 workflow can classify it as INVALID_AI_OUTPUT.
-        return parse_model_json_object(raw_text)
-
-
 class FakeAIClient:
     """Deterministic test client that returns one canned raw response."""
 
@@ -387,25 +388,12 @@ class FakeAIClient:
         self.response = response
         self.calls: list[tuple[str, dict]] = []
 
-    def generate_json(self, system_prompt: str, user_payload: dict) -> object:
+    def generate_json(
+        self,
+        system_prompt: str,
+        user_payload: dict,
+        *,
+        json_schema: dict[str, Any] | None = None,
+    ) -> object:
         self.calls.append((system_prompt, user_payload))
         return self.response
-
-
-class FixtureAIClient:
-    """Deterministic scenario-backed client for demonstrations."""
-
-    def __init__(self, scenarios: Mapping[str, object]):
-        if not isinstance(scenarios, Mapping):
-            raise TypeError("scenarios must be a mapping.")
-        self.scenarios = dict(scenarios)
-        self.calls: list[tuple[str, dict]] = []
-
-    def generate_json(self, system_prompt: str, user_payload: dict) -> object:
-        self.calls.append((system_prompt, user_payload))
-        scenario = user_payload.get("scenario")
-        if scenario not in self.scenarios:
-            raise AIConfigError(
-                f"No fixture response registered for scenario '{scenario}'."
-            )
-        return self.scenarios[scenario]

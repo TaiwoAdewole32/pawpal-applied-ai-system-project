@@ -1,16 +1,15 @@
-"""Tests for ai_client.py (Phase 4.1 / 4.2)."""
+"""Tests for the Gemini client configuration and the shared AI base helpers."""
 
 import os
 import unittest
 from unittest.mock import patch
 
-from ai_client import (
-    DEFAULT_MODEL_NAME,
+from pawpal.ai.base import (
     AIConfigError,
     FakeAIClient,
-    GeminiAIClient,
     _redact_secret,
 )
+from pawpal.ai.gemini import DEFAULT_MODEL_NAME, GeminiAIClient
 
 
 class TestFakeAIClient(unittest.TestCase):
@@ -75,23 +74,25 @@ class TestSecretRedaction(unittest.TestCase):
 
 
 class TestImportSafety(unittest.TestCase):
-    def test_import_does_not_require_api_key(self):
-        # Load a throwaway copy of the module (rather than
-        # importlib.reload(ai_client), which mutates sys.modules["ai_client"]
-        # in place and would replace classes like AIResponseParseError with
-        # new objects of the same name -- silently breaking isinstance/
-        # pytest.raises checks in every other test module that already
-        # imported the original classes).
-        import importlib.util
+    def test_import_does_not_require_api_key_or_provider_sdk_setup(self):
+        """Importing any AI module must not need keys: SDKs load lazily in __init__.
 
-        import ai_client
+        Runs in a fresh interpreter with provider keys removed, so the check
+        cannot be satisfied by modules other tests already imported.
+        """
+        import subprocess
+        import sys
 
-        with patch.dict(os.environ, {}, clear=True):
-            spec = importlib.util.spec_from_file_location(
-                "ai_client_import_safety_check", ai_client.__file__
-            )
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)  # must not raise
+        env = {k: v for k, v in os.environ.items()
+               if k not in {"GEMINI_API_KEY", "ANTHROPIC_API_KEY", "PAWPAL_AI_PROVIDER"}}
+        code = (
+            "import pawpal.ai.base, pawpal.ai.gemini, pawpal.ai.anthropic_client, "
+            "pawpal.ai.factory, pawpal.sentinel"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=60
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 if __name__ == "__main__":

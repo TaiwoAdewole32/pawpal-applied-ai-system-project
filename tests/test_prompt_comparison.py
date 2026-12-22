@@ -3,8 +3,8 @@ from __future__ import annotations
 import json
 from datetime import datetime, timezone
 
-from evaluate import DEFAULT_SCENARIOS_PATH, _load_scenario_file
-from prompt_comparison import (
+from pawpal.evaluation.evaluate import DEFAULT_SCENARIOS_PATH, _load_scenario_file
+from pawpal.evaluation.prompt_comparison import (
     _COMPARISON_SCENARIO_IDS,
     _measure,
     print_comparison,
@@ -12,7 +12,7 @@ from prompt_comparison import (
     run_live_comparison,
     write_markdown_table,
 )
-from sentinel_models import ScheduleSnapshot, TaskSnapshot
+from pawpal.snapshot import ScheduleSnapshot, TaskSnapshot
 
 
 def fixed_clock() -> datetime:
@@ -153,9 +153,11 @@ def test_markdown_table_contains_all_five_metric_rows(tmp_path):
 
 
 def test_live_comparison_without_api_key_fails_gracefully(monkeypatch):
-    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-    report = run_live_comparison(api_key=None, clock=fixed_clock)
+    for var in ("GEMINI_API_KEY", "ANTHROPIC_API_KEY", "PAWPAL_AI_PROVIDER"):
+        monkeypatch.delenv(var, raising=False)
+    report = run_live_comparison(clock=fixed_clock)
     assert report["ok"] is False
+    assert "ANTHROPIC_API_KEY" in report["message"]
     assert "GEMINI_API_KEY" in report["message"]
 
 
@@ -169,8 +171,9 @@ def test_print_comparison_never_raises_on_any_report_shape(monkeypatch, capsys):
     print_comparison(fixture_report)
     assert capsys.readouterr().out.strip()
 
-    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-    live_failure = run_live_comparison(api_key=None, clock=fixed_clock)
+    for var in ("GEMINI_API_KEY", "ANTHROPIC_API_KEY", "PAWPAL_AI_PROVIDER"):
+        monkeypatch.delenv(var, raising=False)
+    live_failure = run_live_comparison(clock=fixed_clock)
     print_comparison(live_failure)
     assert capsys.readouterr().out.strip()
 

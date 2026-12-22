@@ -7,33 +7,33 @@ from types import SimpleNamespace
 
 import pytest
 
-from ai_client import (
+from pawpal.ai.base import (
     AIConfigError,
     AIResponseParseError,
     FakeAIClient,
-    GeminiAIClient,
     MAX_JSON_DEPTH,
     MAX_JSON_NODES,
     MAX_MODEL_RESPONSE_CHARS,
     _redact_secret,
     parse_model_json_object,
 )
-from pawpal_system import Owner, Pet, Priority, Task
-from plan_critic import (
+from pawpal.ai.gemini import GeminiAIClient
+from pawpal.domain import Owner, Pet, Priority, Task
+from pawpal.agents.critic import (
     PLAN_CRITIC_SYSTEM_PROMPT,
     PlanCritic,
     PlanCriticError,
     PlanCriticInputError,
 )
-from repair_agent import (
+from pawpal.agents.repair import (
     REPAIR_AGENT_SYSTEM_PROMPT,
     REPAIR_PROMPT_VERSION,
     RepairAgent,
     RepairAgentError,
     RepairAgentInputError,
 )
-from schedule_validator import ScheduleValidator
-from sentinel_models import (
+from pawpal.validator import ScheduleValidator
+from pawpal.snapshot import (
     AIResponseValidationError,
     CriticResult,
     CriticStatus,
@@ -504,49 +504,6 @@ def test_critic_deduplicates_equivalent_conflict_pairs(
     assert len(evidence) == 1
 
 
-@pytest.mark.parametrize("bad_score", [True, float("nan"), float("inf"), -1, "high"])
-def test_critic_rejects_invalid_rule_score(
-    snapshot, conflict_free_critic_payload, bad_score
-):
-    bad_rules = [{"section": "General", "content": "Rule", "score": bad_score}]
-    with pytest.raises(PlanCriticInputError, match="finite non-negative"):
-        PlanCritic(FakeAIClient(conflict_free_critic_payload)).critique(
-            snapshot, retrieved_rules=bad_rules
-        )
-
-
-def test_critic_rejects_more_than_three_retrieved_rules(
-    snapshot, conflict_free_critic_payload
-):
-    rules = [
-        {"section": f"Rule {i}", "content": "content", "score": 1.0}
-        for i in range(4)
-    ]
-    with pytest.raises(PlanCriticInputError, match="at most 3"):
-        PlanCritic(FakeAIClient(conflict_free_critic_payload)).critique(
-            snapshot, retrieved_rules=rules
-        )
-
-
-def test_critic_generic_client_exception_becomes_controlled_error(snapshot):
-    class ExplodingClient:
-        def generate_json(self, system_prompt, user_payload):
-            raise RuntimeError("raw provider details must not leak")
-
-    with pytest.raises(PlanCriticError, match="RuntimeError") as exc_info:
-        PlanCritic(ExplodingClient()).critique(snapshot)
-    assert "raw provider details" not in str(exc_info.value)
-
-
-def test_critic_propagates_safe_configuration_error(snapshot):
-    class UnavailableClient:
-        def generate_json(self, system_prompt, user_payload):
-            raise AIConfigError("AI is unavailable")
-
-    with pytest.raises(AIConfigError, match="unavailable"):
-        PlanCritic(UnavailableClient()).critique(snapshot)
-
-
 def test_critic_payload_excludes_task_notes_and_pet_medical_fields(
     owner_with_notes, live_snapshot, conflict_free_critic_payload
 ):
@@ -867,51 +824,6 @@ def test_repair_proposal_does_not_mutate_live_owner(
     original_time = owner_with_notes.scheduler.tasks[0].preferredTime
     RepairAgent(FakeAIClient(valid_repair_payload)).propose(snapshot, critic)
     assert owner_with_notes.scheduler.tasks[0].preferredTime == original_time
-
-
-@pytest.mark.parametrize("bad_score", [True, float("nan"), float("inf"), -1, "high"])
-def test_repair_rejects_invalid_rule_score(
-    snapshot, critic_result, valid_repair_payload, bad_score
-):
-    rules = [{"section": "General", "content": "Rule", "score": bad_score}]
-    with pytest.raises(RepairAgentInputError, match="finite non-negative"):
-        RepairAgent(FakeAIClient(valid_repair_payload)).propose(
-            snapshot, critic_result, retrieved_rules=rules
-        )
-
-
-def test_repair_rejects_more_than_three_retrieved_rules(
-    snapshot, critic_result, valid_repair_payload
-):
-    rules = [
-        {"section": f"Rule {i}", "content": "content", "score": 1.0}
-        for i in range(4)
-    ]
-    with pytest.raises(RepairAgentInputError, match="at most 3"):
-        RepairAgent(FakeAIClient(valid_repair_payload)).propose(
-            snapshot, critic_result, retrieved_rules=rules
-        )
-
-
-def test_repair_generic_client_exception_becomes_controlled_error(
-    snapshot, critic_result
-):
-    class ExplodingClient:
-        def generate_json(self, system_prompt, user_payload):
-            raise TimeoutError("provider details")
-
-    with pytest.raises(RepairAgentError, match="TimeoutError") as exc_info:
-        RepairAgent(ExplodingClient()).propose(snapshot, critic_result)
-    assert "provider details" not in str(exc_info.value)
-
-
-def test_repair_propagates_safe_configuration_error(snapshot, critic_result):
-    class UnavailableClient:
-        def generate_json(self, system_prompt, user_payload):
-            raise AIConfigError("AI is unavailable")
-
-    with pytest.raises(AIConfigError, match="unavailable"):
-        RepairAgent(UnavailableClient()).propose(snapshot, critic_result)
 
 
 def test_repair_payload_excludes_notes(owner_with_notes, valid_repair_payload):

@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from datetime import datetime, timezone
 
-from evaluate import (
+from pawpal.evaluation.evaluate import (
     DEFAULT_SCENARIOS_PATH,
     _load_scenario_file,
     _require_scenario_shape,
@@ -11,6 +11,7 @@ from evaluate import (
     run_fixture_mode,
     run_live_mode,
 )
+from support.fakes import QueueAIClient
 
 
 def fixed_clock() -> datetime:
@@ -128,12 +129,14 @@ def test_report_file_written_is_valid_json(tmp_path):
 
 
 def test_live_mode_without_api_key_fails_gracefully(tmp_path, monkeypatch):
-    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    for var in ("GEMINI_API_KEY", "ANTHROPIC_API_KEY", "PAWPAL_AI_PROVIDER"):
+        monkeypatch.delenv(var, raising=False)
     report_path = tmp_path / "live.json"
 
-    report = run_live_mode(report_path=str(report_path), api_key=None, clock=fixed_clock)
+    report = run_live_mode(report_path=str(report_path), clock=fixed_clock)
 
     assert report["ok"] is False
+    assert "ANTHROPIC_API_KEY" in report["message"]
     assert "GEMINI_API_KEY" in report["message"]
     assert not report_path.exists()
 
@@ -369,8 +372,9 @@ def test_print_summary_never_raises_on_any_report_shape(tmp_path, monkeypatch, c
     print_summary(fixture_report)
     assert capsys.readouterr().out.strip()
 
-    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-    live_failure = run_live_mode(report_path=str(tmp_path / "r2.json"), api_key=None, clock=fixed_clock)
+    for var in ("GEMINI_API_KEY", "ANTHROPIC_API_KEY", "PAWPAL_AI_PROVIDER"):
+        monkeypatch.delenv(var, raising=False)
+    live_failure = run_live_mode(report_path=str(tmp_path / "r2.json"), clock=fixed_clock)
     print_summary(live_failure)
     assert capsys.readouterr().out.strip()
 
@@ -469,12 +473,12 @@ def test_unknown_post_review_approval_status_is_rejected(tmp_path):
 
 def test_run_live_mode_with_unreadable_scenario_file_fails_gracefully():
     """A live-mode call still fails gracefully when the scenarios path itself
-    is missing -- exercised with a syntactically valid but nonexistent-key
-    placeholder so no real network call is ever attempted.
+    is missing -- exercised with an injected fake client so no real network
+    call is ever attempted.
     """
     report = run_live_mode(
         scenarios_path="does/not/exist/scenarios.json",
-        api_key="test-key-not-actually-valid",
+        client=QueueAIClient(),  # never called: the scenario file fails first
         clock=fixed_clock,
     )
     assert report["ok"] is False
