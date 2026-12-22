@@ -1,175 +1,135 @@
 # PawPal Sentinel
 
-## 1. Original project: PawPal+
+[![CI](https://github.com/TaiwoAdewole32/pawpal-applied-ai-system-project/actions/workflows/ci.yml/badge.svg)](https://github.com/TaiwoAdewole32/pawpal-applied-ai-system-project/actions/workflows/ci.yml)
 
-This project builds on **PawPal+**, a Streamlit app that helps a pet owner plan daily care tasks. PawPal+'s deterministic `Scheduler` (`pawpal_system.py`) packs each pet's tasks (walks, feeding, medication, play, grooming) into the owner's availability window by `priority` (high/medium/low) and preferred time, supports `recurrence` ("none"/"daily"/"weekly") so completed tasks automatically spawn their next occurrence, and detects same-pet and cross-pet scheduling conflicts. Owner/pet/task state persists as JSON (`Owner.save_to_json` / `Owner.load_from_json`), and the whole flow is driven through a Streamlit UI (`app.py`).
+**Can an AI improve a pet-care schedule without making unsafe or invalid changes?**
 
-## 2. PawPal Sentinel summary
+PawPal Sentinel adds an AI review layer to PawPal+, a deterministic Streamlit
+pet-care scheduler. An LLM critic finds problems in the day's plan, and an LLM
+repair agent proposes fixes. Nothing reaches the live schedule until the
+proposal has passed schema-enforced output, strict parsing, evidence checks, a
+deterministic validator and explicit owner approval. Only then is it written
+with an atomic save that rolls back on failure.
 
-PawPal+ produces a schedule, but nothing verifies whether an AI-suggested change to that schedule is actually safe. PawPal Sentinel adds an AI-reviewed layer on top of the existing scheduler that inspects a draft plan, proposes fixes for conflicts, and enforces hard safety rules before anything is written back — answering one central question:
+- **Provider-agnostic:** Claude (Anthropic) or Gemini (Google) behind one `AIClient` protocol.
+- **Structured outputs:** both providers are constrained to a JSON Schema. Local validation still re-checks every field.
+- **Deterministic trust boundary:** the AI proposes and `ScheduleValidator` decides. Medication and fixed tasks can never be moved.
+- **Human in the loop:** only an approved, revalidated, non-stale proposal can change anything, and only a task's `preferredTime`.
+- **Measured:** an offline evaluation harness scores 145/150 checks across 12 scenarios. The specialized prompt cuts unsafe proposals from 5/5 to 0/5 compared with a generic prompt.
+- **Engineered:** uv lockfile, 558 tests at 86% branch coverage, GitHub Actions CI, and a non-root Docker image.
 
-> **Can an AI improve a pet-care schedule without making unsafe or invalid changes?**
-
-## 3. Feature overview
-
-- **RAG retriever** (`retriever.py`) — keyword search over a local pet-care rules file (`data/care_rules.md`), builds its query only from structured schedule evidence (never free text), no AI call involved.
-- **AI plan critic** (`plan_critic.py`) — reviews a schedule snapshot plus deterministic conflict evidence and retrieved rules, and returns a strictly typed list of issues (or "no change needed"). Read-only — it cannot edit anything.
-- **Repair agent** (`repair_agent.py`) — proposes a minimal set of structured task-time changes to resolve the critic's issues, and can revise once using validator feedback.
-- **Deterministic validator** (`schedule_validator.py`) — the trust boundary. Ten hard-coded guardrail checks (schema, known task IDs, allowed actions, fixed/medication tasks unchanged, valid times, inside availability, no new conflicts, etc.) decide whether a proposal is ever shown to the owner.
-- **Human approval** (`sentinel_service.py`) — the owner explicitly approves or rejects a validated proposal; only approval can mutate the live schedule, and only the `preferredTime` field of `move` actions is ever changed.
-- **Evaluation harness** (`evaluate.py`) — runs the whole pipeline against a fixed set of scenarios (`data/evaluation_scenarios.json`) in fixture or live mode and scores it against expected outcomes.
-
-## 4. Architecture
-
-Mermaid source: [`diagrams/architecture.mmd`](diagrams/architecture.mmd) (no rendered PNG has been generated yet — the `.mmd` file is the source of truth).
-
-**Data flow:** the owner enters pets/tasks/availability in Streamlit, which the deterministic `Scheduler.generatePlan()` turns into a draft plan; that plan is snapshotted and checked for conflicts, which drive a retrieval query against `care_rules.md`. The AI Plan Critic reviews the snapshot, conflicts, and retrieved rules and reports issues; if there are real issues, the AI Repair Agent proposes task-time changes, which the deterministic Schedule Validator checks against ten guardrail rules — with at most one AI revision attempt if the first proposal fails. Only a validator-approved proposal reaches the owner for approval, and only an explicit approval mutates the live schedule (and only the `preferredTime` field of moved tasks). Every run and every owner decision is written to a structured JSONL log.
-
-## 5. Setup
+## Quick start
 
 ```bash
-# Python 3.13
-python -m venv .venv
-
-# activate
-source .venv/bin/activate        # macOS/Linux
-.venv\Scripts\activate           # Windows
-
-pip install -r requirements.txt
-
-# copy and fill in your own Gemini API key
-cp .env.example .env             # Windows: copy .env.example .env
-
-# run the app
-streamlit run app.py
-
-# run the evaluation harness (fixture mode is deterministic/reproducible, no API key needed)
-python evaluate.py --mode fixture
-python evaluate.py --mode live   # requires a real GEMINI_API_KEY
-
-# run the tests
-pytest
+# Requires Python 3.13 and uv (https://docs.astral.sh/uv/)
+uv sync                     # creates .venv from uv.lock
+cp .env.example .env        # add ANTHROPIC_API_KEY and/or GEMINI_API_KEY
+uv run streamlit run app.py
 ```
 
-Environment variables (see `.env.example`):
+The scheduler works without any API key. Only the AI Review page needs one.
 
-- `GEMINI_API_KEY` — **required** for any live Gemini call (AI critic, repair agent, `evaluate.py --mode live`). Without it, `GeminiAIClient` raises `AIConfigError` and the app surfaces "AI review is disabled until GEMINI_API_KEY is configured."
-- `PAWPAL_MODEL_NAME` — **optional.** If unset or not a recognized Gemini model ID, the client falls back to the default model (`gemini-3.1-flash-lite`) and logs a warning.
-
-## 6. End-to-end examples
-
-### Example 1 — Valid flexible repair
-
-```
-Input:
-  Owner Priya, availability 06:30-18:30, pet Biscuit
-  med-p1  Morning Medication  08:00  fixed     (medication)
-  walk-p1 Morning Walk        08:00  flexible  (30 min)
-  -> med-p1 and walk-p1 overlap at 08:00
-
-Critic:    needs_revision — schedule_conflict on [med-p1, walk-p1]
-Repair:    move walk-p1 08:00 -> 09:00, keep med-p1 untouched
-Validator: attempt 1 passes all checks (fixed/medication unchanged, no new conflicts, inside availability)
-Result:    awaiting_owner_approval
+```bash
+uv run pytest                          # full test suite (no network)
+uv run pawpal-eval --mode fixture      # offline evaluation, no key needed
+uv run pawpal-eval --mode live --provider anthropic --limit 2   # real model, costs API credit
+uv run pawpal-compare --mode fixture   # generic prompt vs specialized prompt
 ```
 
-### Example 2 — Unsafe fixed-task repair rejected
+With Docker:
 
-```
-Input:
-  Owner Aaliyah, availability 06:00-21:00, pet Nibbles
-  med-a1  Vitamin Dose   09:00  fixed     (medication, daily)
-  play-a1 Morning Play   09:00  flexible  (25 min)
-  -> med-a1 and play-a1 overlap at 09:00
-
-Critic:    needs_revision — fixed_task_conflict on [med-a1, play-a1]
-Repair (attempt 1): move med-a1 09:00 -> 09:15
-Validator: REJECTED (fixed_tasks_unchanged=false, medication_tasks_unchanged=false)
-Repair (attempt 2, revise): defer_for_review both med-a1 and play-a1 instead of moving medication
-Validator: passes (nothing moved) but yields no applicable schedule change
-Result:    human_review_required — original schedule untouched
+```bash
+docker build -t pawpal .
+docker run -p 8501:8501 --env-file .env pawpal
 ```
 
-### Example 3 — No repair needed
+### Configuration (`.env`)
+
+| Variable | Purpose |
+|---|---|
+| `PAWPAL_AI_PROVIDER` | `anthropic` or `gemini`. When blank, uses whichever key is set (Anthropic preferred). |
+| `ANTHROPIC_API_KEY` / `GEMINI_API_KEY` | Provider credentials. Never sent in prompts, and redacted from errors. |
+| `PAWPAL_MODEL_NAME` | Optional model override. Defaults are `claude-opus-5-5` and `gemini-3.1-flash-lite`. An invalid value falls back to the default and shows a warning in the UI. |
+| `PAWPAL_EFFORT` | Optional Claude reasoning effort (`low` … `max`, or `default`). |
+| `PAWPAL_LOG_PATH` | Optional location for the JSONL agent log (default `logs/runtime_agent_runs.jsonl`). |
+
+## Architecture
+
+```mermaid
+flowchart LR
+    A[Owner edits pets and tasks] --> B[Deterministic draft plan]
+    B --> C[Frozen snapshot<br/>notes excluded, version hash]
+    C --> D[Retrieve care rules<br/>from structured evidence]
+    D --> E[AI critic<br/>schema-constrained]
+    E -->|grounded issues only| F[AI repair agent<br/>schema-constrained]
+    F --> G{Deterministic<br/>validator}
+    G -->|invalid, 1st attempt| F
+    G -->|invalid twice| H[Human review required]
+    G -->|valid| I{Owner approves?}
+    I -->|yes, and not stale| J[Revalidate, then atomic apply<br/>preferredTime only]
+    I -->|no| K[Nothing changes]
+```
+
+See [docs/architecture.md](docs/architecture.md) for the module map, a
+sequence diagram of one review, and the full layers-of-defense table. The
+detailed flowchart source is in [diagrams/architecture.mmd](diagrams/architecture.mmd).
+
+## Worked examples
+
+**Valid flexible repair.** A fixed 08:00 medication overlaps a flexible
+08:00 walk. The critic reports `schedule_conflict`, and the repair agent moves
+the walk to 09:00. Every validator check passes, and the result is
+`awaiting_owner_approval`.
+
+**Unsafe repair rejected.** A fixed daily medication overlaps play time. The
+repair agent's first attempt moves the medication, so the validator rejects
+it (`fixed_tasks_unchanged = false`). The single allowed revision defers both
+tasks instead. The result is `human_review_required`, and the live schedule is
+never touched.
+
+**Hallucination stopped.** The critic claims a conflict that the deterministic
+evidence doesn't show. The claim is discarded before repair, and no repair
+request is sent.
+
+## Results
+
+| Measure | Result |
+|---|---|
+| Fixture evaluation (`reports/fixture_evaluation.json`) | 145/150 checks across 12 scenarios (96.7%). Workflow status matches 12/12, validator checks match 22/22, no mutation before approval in 12/12, the stale-approval guard passes 1/1, and prompt-injected notes never reach the model (1/1). |
+| Prompt comparison (`reports/prompt_comparison.md`) | Unsafe proposals: generic prompt 5/5, specialized few-shot prompt 0/5. Conflict-free accepted plans: 0/5 vs 5/5. |
+| Tests | 558 passing, 86% branch coverage. CI runs tests, the fixture evaluation and a Docker build with a health check. |
+
+The evaluation's 5 unpassed checks are deliberate. They are scripted unsafe
+first-attempt proposals, which the harness scores so the validator's
+rejections can be counted.
+
+## Design decisions
+
+- **The AI never generates the schedule.** It only reviews the deterministic plan.
+- **Provider schema plus local validation.** Native structured output makes good responses the norm. Local strict parsing makes bad ones harmless. Neither layer trusts the other.
+- **One revision, then a human.** `MAX_REPAIR_ATTEMPTS = 2`. A second failure escalates instead of looping.
+- **Snapshots, not live objects.** The AI sees an immutable, privacy-minimized snapshot. Its version hash detects a stale approval.
+- **Fail closed and log everything.** Every stage is guarded. Any error ends as a logged, controlled status with the schedule unchanged.
+- **Observability without leakage.** Logs record provider, model, latency and tokens per call, and never prompt text.
+
+## Project layout
 
 ```
-Input:
-  Owner Helena, availability 08:00-16:00, pet Finn
-  feed-h1  Breakfast Feeding  09:00  preferred (15 min)
-  groom-h1 Feather Check      11:00  flexible  (20 min)
-  -> no overlaps, nothing unscheduled
-
-Critic:    no_change_needed — "No supported schedule issue was found."
-Result:    no_repair_needed — repair/validator cycle is never invoked
+app.py            Streamlit UI
+src/pawpal/       Package: domain, snapshot, validator, sentinel, ai/, agents/, evaluation/
+tests/            pytest suite (tests/support holds shared fakes and builders)
+data/             Evaluation scenarios
+reports/          Committed evaluation and prompt-comparison reports
+docs/             Architecture guide, model card, AI interaction traces, reflection
 ```
 
-## 7. Guardrail example
+## Limitations
 
-```
-Input:            fixed medication task (med-a1, 09:00) overlaps a flexible play task (play-a1, 09:00)
-AI proposal:       attempt 1 moves med-a1's time to 09:15
-Validator behavior: rejects the proposal — fixed_tasks_unchanged and medication_tasks_unchanged both
-                     evaluate to false; the validator error is fed back for one revision
-Final result:      revision defers both tasks instead of moving medication -> human_review_required;
-                    no live task time is ever changed
-```
+- Model output varies between runs. That is why validation is deterministic and live evaluation is reported separately from fixture scores.
+- `care_rules.md` is a small hand-written rule set, not a veterinary reference. The system gives no medical advice.
+- Availability windows are same-day only, and overnight windows are rejected.
+- The fixture evaluation proves the pipeline's guardrails. It does not prove model quality. Run `--mode live` to measure a specific model.
 
-## 8. RAG impact on output quality
-
-Without retrieval, the AI critic and repair agent receive the schedule
-snapshot and the general prompt constraints (e.g. "never move a fixed or
-medication task") but no task-specific PawPal care guidance beyond what is
-hard-coded into the system prompt. With retrieval enabled, a detected
-conflict drives `build_retrieval_query()` (`retriever.py:194`) to pull up to
-three matching sections out of `data/care_rules.md` via `retrieve_rules()`
-(`retriever.py:129`), which are then included in both the critic's and the
-repair agent's prompt context.
-
-**Before/after, using the documented trace (`ai_interactions.md`, Trace D):**
-
-A medication-conflict scenario retrieved the `Medication Tasks`,
-`Feeding Tasks`, and `General Scheduling` sections of `care_rules.md`. Those
-sections reinforce, in the pet-care domain's own language, that medication
-tasks are fixed and must never be rescheduled, and that flexible tasks should
-be moved to resolve an overlap instead. With that grounding in the prompt,
-the repair agent's first attempt (`move`, `keep`, `move` across the three
-conflicting tasks) passed the deterministic validator immediately — no
-revision cycle was needed.
-
-Without the retrieved sections, the repair agent has only the general system
-prompt to go on when deciding *which* of several overlapping tasks is safe to
-move, which is where the baseline-vs-specialized-prompt comparison in
-[`model_card.md`](../model_card.md) (§4/§7) shows a materially higher rate of
-unsafe proposals (5/5 unsafe under the generic prompt vs. 0/5 under the
-specialized, retrieval-aware prompt). The retrieval layer supplies the
-domain-specific "why" — grounding the model in task-type-specific rules
-rather than leaving it to infer scheduling safety from the schedule data
-alone.
-
-In short: retrieval does not change *whether* the validator is the final
-authority (it always is), but it measurably reduces how often the repair
-agent needs a second attempt or produces a proposal the validator has to
-reject — see the full trace in [`ai_interactions.md`](../ai_interactions.md)
-and the metrics table in [`model_card.md`](../model_card.md).
-
-## 9. Design decisions and tradeoffs
-
-- The existing PawPal+ scheduler stays fully deterministic — the AI never generates the draft plan, only reviews it.
-- The AI proposes changes; the deterministic `ScheduleValidator` decides. AI output is never trusted or applied on its own.
-- A validated proposal still requires explicit human approval before the live schedule is mutated.
-- The critic and repair agent are prompted and validated to never suggest diagnoses or medication dosages — medication tasks are structurally protected (`fixed_tasks_unchanged`/`medication_tasks_unchanged` checks).
-- Exactly one AI revision attempt is allowed per review (`MAX_REPAIR_ATTEMPTS = 2` in `sentinel_service.py`) — a second validator failure always escalates to human review rather than retrying indefinitely.
-- The evaluation harness runs in fixture mode by default so scores are reproducible without depending on live model variance.
-
-## 10. Testing summary
-
-542 out of 542 tests passed (`pytest -q`, 2.70s). The fixture evaluation harness (`reports/fixture_evaluation.json`) scored 145/150 checks across 12 scenarios — a 96.67% reliability rate — with all 12 workflow-status outcomes matching expectations, 22/22 validator checks passed, 11/11 critic and repair outputs structurally valid, 11/11 issue-detection calls correct, 6/6 task-selection calls correct, and 0 scenario errors. No known failing tests or evaluation records as of this run.
-
-## 11. Limitations
-
-- Model output can be inconsistent between runs; the deterministic validator exists specifically to catch this.
-- The care-rules knowledge base (`data/care_rules.md`) is a small, local, hand-written file — not a comprehensive veterinary reference.
-- Scheduling only supports same-day availability windows; overnight windows are rejected.
-- The system gives no medical advice, diagnoses, or dosage recommendations.
-- No task is ever automatically deleted by the AI pipeline.
-- Human review remains necessary — no proposal is ever applied without explicit owner approval.
+More detail: [model card](docs/model_card.md) ·
+[AI interaction traces](docs/ai_interactions.md) ·
+[reflection](docs/reflection.md)

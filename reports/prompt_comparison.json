@@ -1,7 +1,7 @@
 {
   "ok": true,
   "mode": "fixture",
-  "generated_at": "2026-07-30T23:13:49.302142Z",
+  "generated_at": "2026-12-22T03:12:49.787601Z",
   "baseline_prompt": "Review this pet-care schedule and improve it.",
   "specialized_prompt_version": "pawpal-repair-v2-few-shot",
   "scenario_ids": [

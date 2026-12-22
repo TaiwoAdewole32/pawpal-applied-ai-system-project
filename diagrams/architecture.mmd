@@ -2,34 +2,38 @@ flowchart TD
 
     subgraph INPUT["Input"]
         A["Owner enters pets, tasks, availability\n(Streamlit app.py forms)"]
-        A1["Owner / Pet / Task objects\n(pawpal_system.py)"]
-        A2["owner.save_to_json() -> data.json"]
+        A1["Owner / Pet / Task objects\n(pawpal/domain.py)"]
+        A2["owner.save_to_json() -> data.json\n(atomic write, pawpal/persistence.py)"]
         A --> A1 --> A2
     end
 
     subgraph SCHED["Deterministic Scheduling"]
-        B["Scheduler.generatePlan()\n(pawpal_system.py) - draft plan"]
-        B1["build_schedule_snapshot(owner)\n(sentinel_models.py) -> ScheduleSnapshot + version hash"]
-        B2["find_conflicts()\n(schedule_validator.py) -> conflict/availability evidence"]
+        B["Scheduler.generatePlan()\n(pawpal/domain.py) - draft plan"]
+        B1["build_schedule_snapshot(owner)\n(pawpal/snapshot.py) -> ScheduleSnapshot + version hash\n(task notes excluded)"]
+        B2["find_conflicts()\n(pawpal/validator.py) -> same-day conflict/availability evidence"]
         B --> B1 --> B2
     end
 
     subgraph RETR["Retrieval"]
-        R1["build_retrieval_query()\n(retriever.py)"]
-        R2["retrieve_rules()\n(retriever.py) - keyword search"]
-        R3[("data/care_rules.md")]
+        R1["build_retrieval_query()\n(pawpal/retrieval.py)"]
+        R2["retrieve_rules()\n(pawpal/retrieval.py) - keyword search"]
+        R3[("pawpal/data/care_rules.md")]
         R1 --> R2
         R3 --> R2
     end
 
     subgraph AI["AI Review & Repair Loop"]
-        E["PlanCritic.critique()\n(plan_critic.py) -> CriticResult"]
-        AIC["AIClient.generate_json()\n(ai_client.py / GeminiAIClient)"]
+        E["PlanCritic.critique()\n(pawpal/agents/critic.py) -> CriticResult"]
+        AIC["AIClient.generate_json(json_schema=...)\ncreate_ai_client() picks provider\n(pawpal/ai/factory.py)"]
+        CL["AnthropicAIClient\nClaude + structured outputs\n(pawpal/ai/anthropic_client.py)"]
+        GM["GeminiAIClient\nJSON mode + schema\n(pawpal/ai/gemini.py)"]
+        AIC --> CL
+        AIC --> GM
         D1{"Critic finds\nreal issues?"}
-        F["RepairAgent.propose()\n(repair_agent.py, attempt 1) -> RepairResult"]
-        G["ScheduleValidator.validate()\n(schedule_validator.py) -> ValidationResult"]
+        F["RepairAgent.propose()\n(pawpal/agents/repair.py, attempt 1) -> RepairResult"]
+        G["ScheduleValidator.validate()\n(pawpal/validator.py) -> ValidationResult"]
         D2{"Valid?\n(attempt 1)"}
-        F2["RepairAgent.revise()\n(repair_agent.py, attempt 2, with validator errors)"]
+        F2["RepairAgent.revise()\n(pawpal/agents/repair.py, attempt 2, with validator errors)"]
         G2["ScheduleValidator.validate()\n(attempt 2)"]
         D3{"Valid?\n(attempt 2, final)"}
 
@@ -58,8 +62,8 @@ flowchart TD
     end
 
     subgraph OUT["Output & Logging"]
-        L1["AgentLogger.log_run()\n(agent_logger.py)"]
-        L2["AgentLogger.log_decision()\n(agent_logger.py)"]
+        L1["AgentLogger.log_run()\n(pawpal/run_log.py: provider, model, latency, tokens)"]
+        L2["AgentLogger.log_decision()\n(pawpal/run_log.py)"]
         LOG[("logs/runtime_agent_runs.jsonl")]
         OUT1["Final schedule displayed\n(Streamlit app.py)"]
         L1 --> LOG
@@ -69,7 +73,7 @@ flowchart TD
     end
 
     subgraph EVAL["Evaluation Harness (offline)"]
-        N["evaluate.py\n(fixture ScenarioAIClient or live GeminiAIClient)"]
+        N["pawpal-eval\n(pawpal/evaluation/evaluate.py)\nfixture ScenarioAIClient or live provider"]
     end
 
     A2 --> B

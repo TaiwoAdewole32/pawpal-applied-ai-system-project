@@ -1,5 +1,12 @@
 # PawPal Sentinel — Model Card
 
+> **Version note (v2, December 2026):** the measurements and traces below were
+> recorded with the original Gemini-only v1. Since then the code moved into the
+> `src/pawpal` package (for example `plan_critic.py` is now `pawpal/agents/critic.py`),
+> and the AI layer became provider-agnostic (Claude or Gemini) with
+> schema-enforced structured output. The safety pipeline being described is
+> unchanged. See [architecture.md](architecture.md) for the current module map.
+
 ## 1. System purpose
 
 PawPal Sentinel is an AI-assisted review layer on top of PawPal+'s deterministic scheduler. It never generates or applies a schedule itself — it critiques an already-generated draft plan, proposes repairs for issues it finds, and hands every proposal through a deterministic validator and explicit human approval before anything can change. Its purpose is narrow: catch and safely fix schedule conflicts and availability problems without ever taking unsafe or unreviewed action on a pet's care plan.

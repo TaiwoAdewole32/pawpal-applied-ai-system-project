@@ -1,8 +1,15 @@
 # PawPal Sentinel — AI Interactions Log
 
+> **Version note (v2, December 2026):** the measurements and traces below were
+> recorded with the original Gemini-only v1. Since then the code moved into the
+> `src/pawpal` package (for example `plan_critic.py` is now `pawpal/agents/critic.py`),
+> and the AI layer became provider-agnostic (Claude or Gemini) with
+> schema-enforced structured output. The safety pipeline being described is
+> unchanged. See [architecture.md](architecture.md) for the current module map.
+
 This file documents observable AI-system behavior only: inputs, outputs, decisions, and validator evidence. It does **not** contain and never will contain hidden chain-of-thought — the critic and repair agent are prompted to return structured JSON only, and everything logged here is exactly what the system actually received or produced.
 
-Sample records referenced below are extracted verbatim (byte-for-byte) from real runtime logs: [`logs/sample_agent_runs.jsonl`](logs/sample_agent_runs.jsonl), a 4-record excerpt of [`logs/runtime_agent_runs.jsonl`](logs/runtime_agent_runs.jsonl).
+Sample records referenced below are extracted verbatim (byte-for-byte) from real runtime logs: [`logs/sample_agent_runs.jsonl`](../logs/sample_agent_runs.jsonl), a 4-record excerpt of `logs/runtime_agent_runs.jsonl` (local only, not committed).
 
 ## 1. Prompt-design decisions
 
@@ -110,4 +117,4 @@ This run's retrieval query pulled the `Medication Tasks`, `Feeding Tasks`, and `
 
 ## 3. Full sample log
 
-The exact JSONL records behind traces A–D live in [`logs/sample_agent_runs.jsonl`](logs/sample_agent_runs.jsonl) (4 records), a direct excerpt of the full runtime log at [`logs/runtime_agent_runs.jsonl`](logs/runtime_agent_runs.jsonl) (249 records as of this writing). Every record is written by `AgentLogger.log_run()`/`log_decision()` (`agent_logger.py`) and contains only structured, privacy-minimized fields — task IDs, times, statuses, and validator error strings. No task notes, owner names, or free-text model reasoning are ever logged.
+The exact JSONL records behind traces A–D live in [`logs/sample_agent_runs.jsonl`](../logs/sample_agent_runs.jsonl) (4 records), a direct excerpt of the full runtime log at `logs/runtime_agent_runs.jsonl` (local only, not committed) (249 records as of this writing). Every record is written by `AgentLogger.log_run()`/`log_decision()` (`agent_logger.py`) and contains only structured, privacy-minimized fields — task IDs, times, statuses, and validator error strings. No task notes, owner names, or free-text model reasoning are ever logged.
