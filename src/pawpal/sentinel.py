@@ -10,34 +10,36 @@ and Phase 5.4 records compact observable evidence in structured JSONL logs.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+import uuid
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import Enum
 from typing import Callable
 
-from agent_logger import AgentLogError, AgentLogger
-from ai_client import AIClient, AIConfigError
-from pawpal_system import Owner
-from plan_critic import (
+from pawpal._util import hhmm_to_minutes, minutes_since_midnight
+from pawpal.run_log import AgentLogError, AgentLogger
+from pawpal.ai.base import AIClient, AIConfigError, CallMetadata
+from pawpal.domain import Owner
+from pawpal.agents.critic import (
     CRITIC_PROMPT_VERSION,
     PlanCritic,
     PlanCriticError,
     PlanCriticInputError,
 )
-from repair_agent import (
+from pawpal.agents.repair import (
     REPAIR_PROMPT_VERSION,
     RepairAgent,
     RepairAgentError,
     RepairAgentInputError,
 )
-from retriever import (
+from pawpal.retrieval import (
     DEFAULT_RULES_PATH,
     MAX_TOP_K,
     RetrievedRule,
     build_retrieval_query,
     retrieve_rules,
 )
-from schedule_validator import (
+from pawpal.validator import (
     Conflict,
     InvalidProposalError,
     PersistenceApplyError,
@@ -47,7 +49,7 @@ from schedule_validator import (
     apply_approved_changes,
     find_conflicts,
 )
-from sentinel_models import (
+from pawpal.snapshot import (
     CriticResult,
     CriticStatus,
     ProposedChange,
@@ -131,6 +133,11 @@ class AgentRun:
     validated_changes: tuple[ProposedChange, ...] = ()
     final_validation: ValidationResult | None = None
     warnings: tuple[str, ...] = ()
+    # Stable identity for one review. Unlike id(run), it survives
+    # dataclasses.replace() and is never reused for a different run.
+    run_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    # Provider/model/latency/token metadata for each AI call in this review.
+    ai_calls: tuple[CallMetadata, ...] = ()
 
     @property
     def can_approve(self) -> bool:
@@ -147,6 +154,31 @@ class AgentRun:
 RuleRetriever = Callable[[object, str, int], list[RetrievedRule]]
 
 
+class _RecordingAIClient:
+    """Transparent ``AIClient`` proxy that collects each call's ``last_call``.
+
+    Lets the sentinel log observability data for every model call without
+    the critic or repair agent knowing about it. Clients without a
+    ``last_call`` attribute (test fakes) simply record nothing.
+    """
+
+    def __init__(self, inner: AIClient) -> None:
+        self._inner = inner
+        self.calls: list[CallMetadata] = []
+
+    def generate_json(self, system_prompt, user_payload, *, json_schema=None):
+        try:
+            return self._inner.generate_json(
+                system_prompt, user_payload, json_schema=json_schema
+            )
+        finally:
+            metadata = getattr(self._inner, "last_call", None)
+            if isinstance(metadata, CallMetadata) and (
+                not self.calls or self.calls[-1] is not metadata
+            ):
+                self.calls.append(metadata)
+
+
 class PawPalSentinel:
     """Coordinates the bounded multi-step Sentinel review workflow."""
 
@@ -161,6 +193,7 @@ class PawPalSentinel:
         rule_retriever: RuleRetriever = retrieve_rules,
         logger: AgentLogger | None = None,
         enable_logging: bool = True,
+        closed_run_keys: set[tuple[str, str]] | None = None,
     ) -> None:
         if ai_client is None or not callable(getattr(ai_client, "generate_json", None)):
             raise TypeError(
@@ -177,8 +210,9 @@ class PawPalSentinel:
         if logger is not None and not callable(getattr(logger, "log_run", None)):
             raise TypeError("logger must provide log_run(run, prompt_version=...).")
 
-        self.critic = PlanCritic(ai_client)
-        self.repair_agent = RepairAgent(ai_client)
+        self._ai = _RecordingAIClient(ai_client)
+        self.critic = PlanCritic(self._ai)
+        self.repair_agent = RepairAgent(self._ai)
         self.validator = validator or ScheduleValidator()
         self.rules_path = rules_path
         self.rule_retriever = rule_retriever
@@ -186,40 +220,13 @@ class PawPalSentinel:
         self.prompt_version = (
             f"critic:{CRITIC_PROMPT_VERSION}|repair:{REPAIR_PROMPT_VERSION}"
         )
-        # Prevent the same in-memory pending run from being approved after it
-        # was rejected or from being applied twice. Streamlit should still
-        # clear the pending run from session state after either decision.
-        self._closed_run_keys: set[tuple[int, str]] = set()
-
-    @staticmethod
-    def _proposal_payload(result: RepairResult) -> list[dict[str, object]]:
-        """Convert a typed RepairResult into the validator's raw-list boundary."""
-        return [
-            {
-                "task_id": change.task_id,
-                "action": change.action,
-                "original_time": change.original_time,
-                "new_time": change.new_time,
-                "reason": change.reason,
-            }
-            for change in result.proposed_changes
-        ]
-
-    @staticmethod
-    def _changes_payload(
-        changes: tuple[ProposedChange, ...] | list[ProposedChange],
-    ) -> list[dict[str, object]]:
-        """Convert typed changes back through the validator's strict boundary."""
-        return [
-            {
-                "task_id": change.task_id,
-                "action": change.action,
-                "original_time": change.original_time,
-                "new_time": change.new_time,
-                "reason": change.reason,
-            }
-            for change in changes
-        ]
+        # Prevent the same pending run from being approved after it was
+        # rejected or from being applied twice. Callers that create a new
+        # sentinel per action (Streamlit) pass a set that outlives the
+        # instance, e.g. one stored in session state.
+        self._closed_run_keys: set[tuple[str, str]] = (
+            closed_run_keys if closed_run_keys is not None else set()
+        )
 
     @staticmethod
     def _reviewed_tasks(
@@ -245,25 +252,24 @@ class PawPalSentinel:
     ) -> tuple[frozenset[str], bool]:
         """Return (outside-window task IDs, over-capacity) evidence."""
         try:
-            start = datetime.strptime(snapshot.availability_start, "%H:%M")
-            end = datetime.strptime(snapshot.availability_end, "%H:%M")
+            start_minutes = minutes_since_midnight(
+                datetime.strptime(snapshot.availability_start, "%H:%M").time()
+            )
+            end_minutes = minutes_since_midnight(
+                datetime.strptime(snapshot.availability_end, "%H:%M").time()
+            )
         except (TypeError, ValueError):
             return frozenset(), False
 
         # Sentinel's validator deliberately rejects overnight windows. Do not
         # fabricate per-task availability evidence for a window this phase does
         # not yet model.
-        if end <= start:
+        if end_minutes <= start_minutes:
             return frozenset(), False
 
-        start_minutes = start.hour * 60 + start.minute
-        end_minutes = end.hour * 60 + end.minute
         outside_task_ids: set[str] = set()
         for task in reviewed_tasks:
-            task_start = (
-                int(task.preferred_time[:2]) * 60
-                + int(task.preferred_time[3:])
-            )
+            task_start = hhmm_to_minutes(task.preferred_time)
             if (
                 task_start < start_minutes
                 or task_start + task.duration_minutes > end_minutes
@@ -418,10 +424,10 @@ class PawPalSentinel:
         return replace(run, warnings=tuple((*run.warnings, warning)))
 
     @staticmethod
-    def _run_key(run: object) -> tuple[int, str] | None:
+    def _run_key(run: object) -> tuple[str, str] | None:
         if not isinstance(run, AgentRun) or run.snapshot is None:
             return None
-        return (id(run), run.snapshot.version)
+        return (run.run_id, run.snapshot.version)
 
     def _finalize_decision(
         self,
@@ -519,7 +525,7 @@ class PawPalSentinel:
         try:
             fresh_validation = self.validator.validate(
                 current_snapshot,
-                self._changes_payload(run.validated_changes),
+                [change.to_dict() for change in run.validated_changes],
             )
             fresh_validation = self._require_reviewed_conflicts_resolved(
                 current_snapshot,
@@ -668,11 +674,18 @@ class PawPalSentinel:
             )
 
         warnings: list[str] = []
+        self._ai.calls = []
 
         # 1-3: Generate the existing deterministic draft, snapshot it, and
         # collect deterministic conflict/unscheduled evidence.
+        scheduler = owner.scheduler
+        saved_plan = (
+            list(scheduler.dailyPlan),
+            list(scheduler.unscheduledTasks),
+            scheduler.planGenerated,
+        )
         try:
-            owner.scheduler.generatePlan()
+            scheduler.generatePlan()
             snapshot = build_schedule_snapshot(owner)
             reviewed_tasks = self._reviewed_tasks(owner, snapshot)
             conflicts = tuple(find_conflicts(reviewed_tasks))
@@ -689,6 +702,14 @@ class PawPalSentinel:
                     f"({type(exc).__name__})."
                 ),
             )
+        finally:
+            # Reviewing must not change what the Generate Schedule page shows;
+            # the snapshot version does not depend on the generated plan.
+            (
+                scheduler.dailyPlan,
+                scheduler.unscheduledTasks,
+                scheduler.planGenerated,
+            ) = saved_plan
 
         issue_labels: list[str] = []
         if conflicts:
@@ -721,6 +742,25 @@ class PawPalSentinel:
                 f"deterministic evidence only ({type(exc).__name__})."
             )
 
+        def finish(status: WorkflowStatus, message: str, **extra: object) -> AgentRun:
+            """Build the run result with the evidence gathered so far.
+
+            Every exit after retrieval carries the same snapshot/evidence
+            context; only the outcome and stage-specific fields differ.
+            """
+            return AgentRun(
+                status=status,
+                message=message,
+                snapshot=snapshot,
+                retrieval_query=retrieval_query,
+                conflicts=conflicts,
+                unscheduled_task_ids=unscheduled_ids,
+                retrieved_rules=retrieved_rules,
+                warnings=tuple(warnings),
+                ai_calls=tuple(self._ai.calls),
+                **extra,
+            )
+
         # 6-7: Critic identifies issues only. Typed parsing errors never reach
         # repair or mutation logic.
         try:
@@ -731,77 +771,41 @@ class PawPalSentinel:
                 retrieved_rules=retrieved_rules,
             )
         except AIConfigError as exc:
-            return AgentRun(
-                status=WorkflowStatus.AI_UNAVAILABLE,
-                message=str(exc),
-                snapshot=snapshot,
-                retrieval_query=retrieval_query,
-                conflicts=conflicts,
-                unscheduled_task_ids=unscheduled_ids,
-                retrieved_rules=retrieved_rules,
-                warnings=tuple(warnings),
+            return finish(
+                WorkflowStatus.AI_UNAVAILABLE,
+                str(exc),
             )
         except PlanCriticInputError as exc:
-            return AgentRun(
-                status=WorkflowStatus.FAILED,
-                message=f"Deterministic critic input was inconsistent: {exc}",
-                snapshot=snapshot,
-                retrieval_query=retrieval_query,
-                conflicts=conflicts,
-                unscheduled_task_ids=unscheduled_ids,
-                retrieved_rules=retrieved_rules,
-                warnings=tuple(warnings),
+            return finish(
+                WorkflowStatus.FAILED,
+                f"Deterministic critic input was inconsistent: {exc}",
             )
         except PlanCriticError as exc:
-            return AgentRun(
-                status=WorkflowStatus.INVALID_AI_OUTPUT,
-                message=str(exc),
-                snapshot=snapshot,
-                retrieval_query=retrieval_query,
-                conflicts=conflicts,
-                unscheduled_task_ids=unscheduled_ids,
-                retrieved_rules=retrieved_rules,
-                warnings=tuple(warnings),
+            return finish(
+                WorkflowStatus.INVALID_AI_OUTPUT,
+                str(exc),
             )
         except Exception as exc:
-            return AgentRun(
-                status=WorkflowStatus.FAILED,
-                message=f"Plan critic failed safely ({type(exc).__name__}).",
-                snapshot=snapshot,
-                retrieval_query=retrieval_query,
-                conflicts=conflicts,
-                unscheduled_task_ids=unscheduled_ids,
-                retrieved_rules=retrieved_rules,
-                warnings=tuple(warnings),
+            return finish(
+                WorkflowStatus.FAILED,
+                f"Plan critic failed safely ({type(exc).__name__}).",
             )
 
         deterministic_issue_exists = bool(conflicts or unscheduled_ids)
         if critic_result.status is CriticStatus.NO_CHANGE_NEEDED:
             if deterministic_issue_exists:
-                return AgentRun(
-                    status=WorkflowStatus.INVALID_AI_OUTPUT,
-                    message=(
+                return finish(
+                    WorkflowStatus.INVALID_AI_OUTPUT,
+                    (
                         "The critic reported no change needed, but deterministic "
                         "conflict or unscheduled-task evidence exists."
                     ),
-                    snapshot=snapshot,
-                    retrieval_query=retrieval_query,
-                    conflicts=conflicts,
-                    unscheduled_task_ids=unscheduled_ids,
-                    retrieved_rules=retrieved_rules,
                     critic_result=critic_result,
-                    warnings=tuple(warnings),
                 )
-            return AgentRun(
-                status=WorkflowStatus.NO_REPAIR_NEEDED,
-                message=critic_result.summary,
-                snapshot=snapshot,
-                retrieval_query=retrieval_query,
-                conflicts=conflicts,
-                unscheduled_task_ids=unscheduled_ids,
-                retrieved_rules=retrieved_rules,
+            return finish(
+                WorkflowStatus.NO_REPAIR_NEEDED,
+                critic_result.summary,
                 critic_result=critic_result,
-                warnings=tuple(warnings),
             )
 
         unsupported_issue_indices = self._unsupported_critic_issues(
@@ -818,30 +822,18 @@ class PawPalSentinel:
                     "The critic reported only issues unsupported by deterministic "
                     "evidence, so no repair request was sent."
                 )
-                return AgentRun(
-                    status=WorkflowStatus.NO_REPAIR_NEEDED,
-                    message="No deterministically supported issue requires repair.",
-                    snapshot=snapshot,
-                    retrieval_query=retrieval_query,
-                    conflicts=conflicts,
-                    unscheduled_task_ids=unscheduled_ids,
-                    retrieved_rules=retrieved_rules,
+                return finish(
+                    WorkflowStatus.NO_REPAIR_NEEDED,
+                    "No deterministically supported issue requires repair.",
                     critic_result=critic_result,
-                    warnings=tuple(warnings),
                 )
-            return AgentRun(
-                status=WorkflowStatus.INVALID_AI_OUTPUT,
-                message=(
+            return finish(
+                WorkflowStatus.INVALID_AI_OUTPUT,
+                (
                     "The critic mixed grounded findings with unsupported issue "
                     "claims; repair was stopped safely."
                 ),
-                snapshot=snapshot,
-                retrieval_query=retrieval_query,
-                conflicts=conflicts,
-                unscheduled_task_ids=unscheduled_ids,
-                retrieved_rules=retrieved_rules,
                 critic_result=critic_result,
-                warnings=tuple(warnings),
             )
 
         # 8-13: One initial proposal plus at most one validator-guided revision.
@@ -868,67 +860,55 @@ class PawPalSentinel:
                         retrieved_rules=retrieved_rules,
                     )
             except AIConfigError as exc:
-                return AgentRun(
-                    status=WorkflowStatus.AI_UNAVAILABLE,
-                    message=str(exc),
-                    snapshot=snapshot,
-                    retrieval_query=retrieval_query,
-                    conflicts=conflicts,
-                    unscheduled_task_ids=unscheduled_ids,
-                    retrieved_rules=retrieved_rules,
+                return finish(
+                    WorkflowStatus.AI_UNAVAILABLE,
+                    str(exc),
                     critic_result=critic_result,
                     repair_attempts=tuple(attempts),
-                    warnings=tuple(warnings),
                 )
             except RepairAgentInputError as exc:
-                return AgentRun(
-                    status=WorkflowStatus.FAILED,
-                    message=f"Deterministic repair input was inconsistent: {exc}",
-                    snapshot=snapshot,
-                    retrieval_query=retrieval_query,
-                    conflicts=conflicts,
-                    unscheduled_task_ids=unscheduled_ids,
-                    retrieved_rules=retrieved_rules,
+                return finish(
+                    WorkflowStatus.FAILED,
+                    f"Deterministic repair input was inconsistent: {exc}",
                     critic_result=critic_result,
                     repair_attempts=tuple(attempts),
-                    warnings=tuple(warnings),
                 )
             except RepairAgentError as exc:
-                return AgentRun(
-                    status=WorkflowStatus.INVALID_AI_OUTPUT,
-                    message=str(exc),
-                    snapshot=snapshot,
-                    retrieval_query=retrieval_query,
-                    conflicts=conflicts,
-                    unscheduled_task_ids=unscheduled_ids,
-                    retrieved_rules=retrieved_rules,
+                return finish(
+                    WorkflowStatus.INVALID_AI_OUTPUT,
+                    str(exc),
                     critic_result=critic_result,
                     repair_attempts=tuple(attempts),
-                    warnings=tuple(warnings),
                 )
             except Exception as exc:
-                return AgentRun(
-                    status=WorkflowStatus.FAILED,
-                    message=f"Repair agent failed safely ({type(exc).__name__}).",
-                    snapshot=snapshot,
-                    retrieval_query=retrieval_query,
-                    conflicts=conflicts,
-                    unscheduled_task_ids=unscheduled_ids,
-                    retrieved_rules=retrieved_rules,
+                return finish(
+                    WorkflowStatus.FAILED,
+                    f"Repair agent failed safely ({type(exc).__name__}).",
                     critic_result=critic_result,
                     repair_attempts=tuple(attempts),
-                    warnings=tuple(warnings),
                 )
 
-            validation = self.validator.validate(
-                snapshot,
-                self._proposal_payload(repair_result),
-            )
-            validation = self._require_reviewed_conflicts_resolved(
-                snapshot,
-                conflicts,
-                validation,
-            )
+            try:
+                validation = self.validator.validate(
+                    snapshot,
+                    [change.to_dict() for change in repair_result.proposed_changes],
+                )
+                validation = self._require_reviewed_conflicts_resolved(
+                    snapshot,
+                    conflicts,
+                    validation,
+                )
+            except Exception as exc:
+                # Fail closed and still reach _finalize_run so the run is logged.
+                return finish(
+                    WorkflowStatus.FAILED,
+                    (
+                        "Deterministic validation failed unexpectedly "
+                        f"({type(exc).__name__}). No live task has been changed."
+                    ),
+                    critic_result=critic_result,
+                    repair_attempts=tuple(attempts),
+                )
             attempts.append(
                 RepairAttempt(
                     attempt=attempt_number,
@@ -939,58 +919,40 @@ class PawPalSentinel:
 
             if validation.valid:
                 if self._requires_human_review(validation):
-                    return AgentRun(
-                        status=WorkflowStatus.HUMAN_REVIEW_REQUIRED,
-                        message=(
+                    return finish(
+                        WorkflowStatus.HUMAN_REVIEW_REQUIRED,
+                        (
                             "The proposal is structurally safe, but it contains "
                             "no complete movable repair and requires owner review."
                         ),
-                        snapshot=snapshot,
-                        retrieval_query=retrieval_query,
-                        conflicts=conflicts,
-                        unscheduled_task_ids=unscheduled_ids,
-                        retrieved_rules=retrieved_rules,
                         critic_result=critic_result,
                         repair_attempts=tuple(attempts),
                         final_validation=validation,
-                        warnings=tuple(warnings),
                     )
 
-                return AgentRun(
-                    status=WorkflowStatus.AWAITING_OWNER_APPROVAL,
-                    message=(
+                return finish(
+                    WorkflowStatus.AWAITING_OWNER_APPROVAL,
+                    (
                         "A validated repair is ready for owner approval. "
                         "No live task has been changed."
                     ),
-                    snapshot=snapshot,
-                    retrieval_query=retrieval_query,
-                    conflicts=conflicts,
-                    unscheduled_task_ids=unscheduled_ids,
-                    retrieved_rules=retrieved_rules,
                     critic_result=critic_result,
                     repair_attempts=tuple(attempts),
                     validated_changes=tuple(validation.normalized_changes),
                     final_validation=validation,
-                    warnings=tuple(warnings),
                 )
 
             previous_result = repair_result
             previous_validation = validation
 
         # Exactly two attempts were used; never request a third.
-        return AgentRun(
-            status=WorkflowStatus.HUMAN_REVIEW_REQUIRED,
-            message=(
+        return finish(
+            WorkflowStatus.HUMAN_REVIEW_REQUIRED,
+            (
                 "Sentinel stopped after two invalid repair attempts. "
                 "The original schedule remains unchanged."
             ),
-            snapshot=snapshot,
-            retrieval_query=retrieval_query,
-            conflicts=conflicts,
-            unscheduled_task_ids=unscheduled_ids,
-            retrieved_rules=retrieved_rules,
             critic_result=critic_result,
             repair_attempts=tuple(attempts),
             final_validation=attempts[-1].validation_result if attempts else None,
-            warnings=tuple(warnings),
         )

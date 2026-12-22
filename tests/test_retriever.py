@@ -10,9 +10,10 @@ import os
 import tempfile
 import unittest
 
-from schedule_validator import Conflict
-from sentinel_models import ScheduleSnapshot, TaskSnapshot
-from retriever import (
+from pawpal import retrieval as retrieval_module
+from pawpal.validator import Conflict
+from pawpal.snapshot import ScheduleSnapshot, TaskSnapshot
+from pawpal.retrieval import (
     MAX_CONTENT_CHARS,
     RetrievedRule,
     build_retrieval_query,
@@ -261,7 +262,8 @@ class TestTopKTypeRobustness(unittest.TestCase):
 
 class TestSectionLengthCapping(unittest.TestCase):
     def setUp(self):
-        fd, self.temp_path = tempfile.mkstemp(suffix=".md", dir="data")
+        # Rules may only load from the package's own data/ directory.
+        fd, self.temp_path = tempfile.mkstemp(suffix=".md", dir=retrieval_module._RULES_DIR)
         os.close(fd)
         long_content = "medication conflict repeat " * 60  # well over MAX_CONTENT_CHARS
         with open(self.temp_path, "w", encoding="utf-8") as f:
@@ -271,7 +273,7 @@ class TestSectionLengthCapping(unittest.TestCase):
         os.remove(self.temp_path)
 
     def test_long_section_is_truncated_to_max_content_chars(self):
-        rel_path = os.path.relpath(self.temp_path)
+        rel_path = f"data/{os.path.basename(self.temp_path)}"
         results = retrieve_rules("medication conflict", rules_path=rel_path)
 
         self.assertTrue(results)
@@ -281,7 +283,7 @@ class TestSectionLengthCapping(unittest.TestCase):
         self.assertTrue(top.content.endswith("..."))
 
     def test_short_section_is_returned_unmodified(self):
-        rel_path = os.path.relpath(self.temp_path)
+        rel_path = f"data/{os.path.basename(self.temp_path)}"
         results = retrieve_rules("feeding preferred", rules_path=rel_path)
 
         matching = [r for r in results if r.section == "Short Section"]

@@ -80,27 +80,31 @@ def _parse_sections(markdown_text: str) -> list[tuple[str, str]]:
     return sections
 
 
-def _is_safe_rules_path(rules_path: object) -> bool:
-    """Reject anything but a path that resolves inside the project's data/ dir.
+def _resolve_rules_path(rules_path: object) -> str | None:
+    """Resolve ``rules_path`` against the module directory, or None if unsafe.
 
     Enforces Phase 3.4's "do not load arbitrary file paths supplied by the
     model" / "use a project-controlled rules path" guardrails in code, not
-    just by caller convention — a path-traversal string or an absolute path
-    pointing elsewhere is rejected rather than opened.
+    just by caller convention: a path-traversal string or an absolute path
+    pointing elsewhere is rejected rather than opened. The *resolved* path is
+    what gets opened, so retrieval works regardless of the process's working
+    directory (previously it validated one path and opened another).
     """
     if not isinstance(rules_path, str) or not rules_path:
-        return False
+        return None
     candidate = os.path.abspath(os.path.join(_MODULE_DIR, rules_path))
     try:
-        return os.path.commonpath([candidate, _RULES_DIR]) == _RULES_DIR
+        if os.path.commonpath([candidate, _RULES_DIR]) != _RULES_DIR:
+            return None
     except ValueError:
         # Different drives on Windows, etc. -- can't be inside _RULES_DIR.
-        return False
+        return None
+    return candidate
 
 
-def _load_sections(rules_path: str) -> list[tuple[str, str]]:
+def _load_sections(resolved_path: str) -> list[tuple[str, str]]:
     try:
-        with open(rules_path, "r", encoding="utf-8") as f:
+        with open(resolved_path, "r", encoding="utf-8") as f:
             text = f.read()
     except OSError:
         return []
@@ -150,14 +154,15 @@ def retrieve_rules(
         return []
     if not isinstance(top_k, int) or top_k <= 0:
         return []
-    if not _is_safe_rules_path(rules_path):
+    resolved_path = _resolve_rules_path(rules_path)
+    if resolved_path is None:
         return []
 
     query_tokens = set(_tokenize(query))
     if not query_tokens:
         return []
 
-    sections = _load_sections(rules_path)
+    sections = _load_sections(resolved_path)
     if not sections:
         return []
 

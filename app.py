@@ -3,10 +3,12 @@ import os
 import pandas as pd
 import streamlit as st
 from dotenv import load_dotenv
-from pawpal_system import Pet, Priority, Task, Owner, Flexibility, format_time, format_duration
-from ai_client import AIConfigError, GeminiAIClient
-from sentinel_service import PawPalSentinel, WorkflowStatus, ApprovalStatus
-from sentinel_models import build_schedule_snapshot
+from pawpal.domain import CorruptDataError, Pet, Priority, Task, Owner, Flexibility, format_time, format_duration
+from pawpal.persistence import backup_corrupt_file
+from pawpal.ai.base import AIClient, AIConfigError
+from pawpal.ai.factory import create_ai_client
+from pawpal.sentinel import PawPalSentinel, WorkflowStatus, ApprovalStatus
+from pawpal.snapshot import build_schedule_snapshot
 
 load_dotenv()
 
@@ -139,9 +141,14 @@ SENTINEL_IDLE_STATUS = "idle"
 MAX_SENTINEL_HISTORY = 20
 
 @st.cache_resource
-def _get_ai_client() -> GeminiAIClient:
-    """Build the Gemini SDK client once per app process, not once per session."""
-    return GeminiAIClient()
+def _get_ai_client() -> AIClient:
+    """Build the configured provider's client once per app process.
+
+    The provider comes from PAWPAL_AI_PROVIDER (or whichever API key is set).
+    A configuration error is raised, not cached, so "Retry AI Configuration"
+    re-reads the environment.
+    """
+    return create_ai_client()
 
 
 if "ai_client" not in st.session_state:
@@ -206,6 +213,40 @@ def _set_sentinel_notice(level: str, message: object, state=None) -> None:
     }
 
 
+FLASH_KEY = "flash_notice"
+
+
+def _flash_success(message: str) -> None:
+    """Queue a success message that is shown after the next ``st.rerun()``.
+
+    Calling ``st.success`` right before ``st.rerun`` discards the message, so
+    edits previously completed silently.
+    """
+    st.session_state[FLASH_KEY] = message
+
+
+def _render_flash() -> None:
+    message = st.session_state.pop(FLASH_KEY, None)
+    if isinstance(message, str) and message.strip():
+        st.success(message)
+
+
+SENTINEL_CLOSED_RUNS_KEY = "sentinel_closed_run_keys"
+
+
+def _new_sentinel(ai_client) -> PawPalSentinel:
+    """Build a sentinel whose decided-run registry lives in session state.
+
+    A new sentinel is created per action, so the registry must outlive the
+    instance or the double-approval/approve-after-reject guard is a no-op.
+    """
+    closed = st.session_state.get(SENTINEL_CLOSED_RUNS_KEY)
+    if not isinstance(closed, set):
+        closed = set()
+        st.session_state[SENTINEL_CLOSED_RUNS_KEY] = closed
+    return PawPalSentinel(ai_client, closed_run_keys=closed)
+
+
 def _render_sentinel_notice() -> None:
     """Render and consume a one-time Sentinel notice."""
     notice = st.session_state.pop(SENTINEL_NOTICE_KEY, None)
@@ -265,7 +306,7 @@ def run_sentinel_review(owner: Owner):
         return None
 
     try:
-        sentinel = PawPalSentinel(ai_client)
+        sentinel = _new_sentinel(ai_client)
         run = sentinel.review_plan(owner)
     except Exception as exc:
         # Do not surface raw exception text because third-party SDK errors may
@@ -293,7 +334,7 @@ def reject_pending_sentinel_review() -> str:
     ai_client = st.session_state.get("ai_client")
     if ai_client is not None:
         try:
-            result = PawPalSentinel(ai_client).reject(run)
+            result = _new_sentinel(ai_client).reject(run)
             result_message = getattr(result, "message", None)
             raw_status = getattr(getattr(result, "status", None), "value", None)
             if isinstance(result_message, str) and result_message.strip():
@@ -666,7 +707,7 @@ def approve_pending_sentinel_review(owner: Owner) -> tuple[bool, str, str]:
         return False, "AI approval is unavailable because the AI client is not configured.", ApprovalStatus.FAILED.value
 
     try:
-        result = PawPalSentinel(ai_client).approve(owner, run, data_file=DATA_FILE)
+        result = _new_sentinel(ai_client).approve(owner, run, data_file=DATA_FILE)
     except Exception as exc:
         return (
             False,
@@ -770,7 +811,7 @@ def render_final_schedule_confirmation(owner: Owner) -> None:
     st.button(
         "View Updated Schedule",
         key="sentinel_view_updated_schedule",
-        use_container_width=True,
+        width="stretch",
         on_click=_set_active_section,
         args=("Generate Schedule",),
     )
@@ -785,13 +826,16 @@ def _safe_workflow_message(run: object, status: str) -> str:
     if status == WorkflowStatus.AI_UNAVAILABLE.value:
         if "model" in lowered and any(token in lowered for token in ("invalid", "format", "argument")):
             return (
-                "AI review is unavailable because the configured Gemini model name "
+                "AI review is unavailable because the configured model name "
                 "was invalid. PawPal+ preserved the original schedule."
             )
         if any(token in lowered for token in ("timeout", "timed out", "deadline exceeded")):
             return "The AI request timed out. The original schedule was preserved; try again shortly."
-        if "missing gemini_api_key" in lowered:
-            return "AI review is disabled until GEMINI_API_KEY is configured."
+        if "missing" in lowered and "api_key" in lowered:
+            return (
+                "AI review is disabled until ANTHROPIC_API_KEY or GEMINI_API_KEY "
+                "is configured."
+            )
         if "rate limit" in lowered or "429" in lowered:
             return "The AI service rate limit was reached. The original schedule was preserved."
         return raw_message or "AI review is temporarily unavailable. The original schedule was preserved."
@@ -939,13 +983,13 @@ def render_sentinel_state_summary(owner: Owner) -> None:
             "Approve Validated Changes",
             key="sentinel_approve_suggested_changes",
             disabled=not approval_ready,
-            use_container_width=True,
+            width="stretch",
         )
     with reject_col:
         reject_clicked = st.button(
             "Reject and Keep Original",
             key="sentinel_reject_suggested_changes",
-            use_container_width=True,
+            width="stretch",
         )
 
     if approve_clicked:
@@ -1070,7 +1114,7 @@ def render_task_card(t: Task, owner: "Owner", key_prefix: str) -> None:
                     return
 
                 if next_task is not None:
-                    st.success(
+                    _flash_success(
                         f"Next '{next_task.taskName}' scheduled for "
                         f"{next_task.dueDate}."
                     )
@@ -1119,7 +1163,7 @@ def render_task_card(t: Task, owner: "Owner", key_prefix: str) -> None:
                             t,
                         )
                     return
-                st.success(f"Task '{t.taskName}' deleted.")
+                _flash_success(f"Task '{t.taskName}' deleted.")
                 st.rerun()
 
         with st.expander("Edit"):
@@ -1189,7 +1233,7 @@ def render_task_card(t: Task, owner: "Owner", key_prefix: str) -> None:
                         key=f"edit_tdue_{key_prefix}_{t.taskId}",
                     )
                 edit_task_save = st.form_submit_button(
-                    "Save Changes", use_container_width=True
+                    "Save Changes", width="stretch"
                 )
 
             if edit_task_save:
@@ -1227,14 +1271,19 @@ def render_task_card(t: Task, owner: "Owner", key_prefix: str) -> None:
                 if not _safe_save_owner(owner):
                     owner.scheduler.editTask(t)
                     return
-                st.success(f"Task '{normalized_name}' updated.")
+                _flash_success(f"Task '{normalized_name}' updated.")
                 st.rerun()
 
 
 @st.cache_data
-def _load_owner_cached(filepath: str, _mtime: float) -> Owner | None:
-    """Cache the parsed Owner per file-modified-time so unrelated reruns and
-    new sessions skip re-reading and re-parsing an unchanged data.json."""
+def _load_owner_cached(filepath: str, mtime: float) -> Owner | None:
+    """Cache the parsed Owner per file-modified-time.
+
+    ``mtime`` is deliberately NOT underscore-prefixed: Streamlit skips hashing
+    underscore-prefixed arguments, which would freeze the cache on the first
+    load and serve stale data to every new session. ``st.cache_data`` returns
+    a fresh copy per call, so sessions never share a mutable Owner.
+    """
     return Owner.load_from_json(filepath)
 
 
@@ -1243,7 +1292,23 @@ if "owner" not in st.session_state:
         data_mtime = os.path.getmtime(DATA_FILE)
     except OSError:
         data_mtime = 0.0
-    loaded_owner = _load_owner_cached(DATA_FILE, data_mtime)
+    try:
+        loaded_owner = _load_owner_cached(DATA_FILE, data_mtime)
+    except CorruptDataError:
+        try:
+            backup_path = backup_corrupt_file(DATA_FILE)
+            os.remove(DATA_FILE)
+        except OSError:
+            st.error(
+                f"{DATA_FILE} is unreadable and could not be backed up. "
+                "Fix or move the file manually, then reload."
+            )
+            st.stop()
+        loaded_owner = None
+        st.error(
+            f"{DATA_FILE} was unreadable and has been moved to {backup_path.name}. "
+            "Starting with an empty profile; your original data is preserved in that backup."
+        )
     if isinstance(loaded_owner, Owner):
         st.session_state.owner = loaded_owner
 
@@ -1293,7 +1358,7 @@ def _render_missing_owner_guard() -> bool:
     st.info("Create the owner profile before using this section.")
     st.button(
         "Go to Owner Setup",
-        use_container_width=True,
+        width="stretch",
         on_click=_set_active_section,
         args=("Owner Setup",),
     )
@@ -1343,7 +1408,7 @@ def render_owner_section() -> None:
             end_time = time_picker("Available until", default_end, "owner_end")
         submitted = st.form_submit_button(
             "Save Owner",
-            use_container_width=True,
+            width="stretch",
         )
 
     if submitted:
@@ -1445,7 +1510,7 @@ def render_pet_section() -> None:
                 "Medication (or 'none')", value="none", max_chars=200
             )
         pet_submitted = st.form_submit_button(
-            "Add Pet", use_container_width=True
+            "Add Pet", width="stretch"
         )
 
     if pet_submitted:
@@ -1546,7 +1611,7 @@ def render_pet_section() -> None:
                         key=f"edit_med_{pet_key}",
                     )
                 save_clicked = st.form_submit_button(
-                    "Save Changes", use_container_width=True
+                    "Save Changes", width="stretch"
                 )
 
             if save_clicked:
@@ -1580,7 +1645,7 @@ def render_pet_section() -> None:
                         _invalidate_generated_schedule(owner)
                         clear_pending_sentinel_review()
                         if _safe_save_owner(owner):
-                            st.success(f"Pet '{normalized_name}' updated.")
+                            _flash_success(f"Pet '{normalized_name}' updated.")
                             st.rerun()
                         for field_name, old_value in previous_values.items():
                             pet.updatePet(field_name, old_value)
@@ -1595,7 +1660,7 @@ def render_pet_section() -> None:
             if st.button(
                 "Remove Pet",
                 key=f"remove_pet_{pet_key}",
-                use_container_width=True,
+                width="stretch",
             ):
                 removed_name = pet.name
                 pet_index = owner.pets.index(pet)
@@ -1629,7 +1694,7 @@ def render_pet_section() -> None:
                 _invalidate_generated_schedule(owner)
                 clear_pending_sentinel_review()
                 if _safe_save_owner(owner):
-                    st.success(f"Pet '{removed_name}' and its tasks were removed.")
+                    _flash_success(f"Pet '{removed_name}' and its tasks were removed.")
                     st.rerun()
 
                 owner.pets.insert(min(pet_index, len(owner.pets)), pet)
@@ -1675,7 +1740,7 @@ def render_task_section() -> None:
         st.info("Add at least one pet before scheduling a task.")
         st.button(
             "Go to Pets",
-            use_container_width=True,
+            width="stretch",
             on_click=_set_active_section,
             args=("Pets",),
         )
@@ -1716,7 +1781,7 @@ def render_task_section() -> None:
             )
             due_date = st.date_input("Due date", value=datetime.date.today())
         task_submitted = st.form_submit_button(
-            "Add Task", use_container_width=True
+            "Add Task", width="stretch"
         )
 
     if task_submitted:
@@ -1843,7 +1908,7 @@ def render_current_schedule(owner: Owner) -> None:
             ordered_tasks = scheduler.sort_by_time(scheduler.dailyPlan)
 
         grid_df = pd.DataFrame(_schedule_grid_rows(ordered_tasks))
-        st.dataframe(grid_df, hide_index=True, use_container_width=True)
+        st.dataframe(grid_df, hide_index=True, width="stretch")
 
     if scheduler.unscheduledTasks:
         st.markdown("### Not Scheduled")
@@ -1874,13 +1939,13 @@ def render_schedule_section() -> None:
         st.info("Add at least one task before generating a schedule.")
         st.button(
             "Go to Schedule a Task",
-            use_container_width=True,
+            width="stretch",
             on_click=_set_active_section,
             args=("Schedule a Task",),
         )
         return
 
-    if st.button("Generate Schedule", type="primary", use_container_width=True):
+    if st.button("Generate Schedule", type="primary", width="stretch"):
         clear_pending_sentinel_review()
         with st.status("Building the daily schedule...", expanded=True) as status_box:
             st.write("Sorting eligible tasks by priority and preferred time.")
@@ -1924,9 +1989,9 @@ def render_ai_generation_control(owner: Owner) -> None:
         st.button(
             "Generate AI Review",
             disabled=True,
-            use_container_width=True,
+            width="stretch",
         )
-        if st.button("Retry AI Configuration", use_container_width=True):
+        if st.button("Retry AI Configuration", width="stretch"):
             st.session_state.pop("ai_client", None)
             st.session_state.pop("ai_status", None)
             st.session_state.pop("ai_config_warning", None)
@@ -1938,11 +2003,11 @@ def render_ai_generation_control(owner: Owner) -> None:
         st.button(
             "Generate AI Review",
             disabled=True,
-            use_container_width=True,
+            width="stretch",
         )
         return
 
-    if st.button("Generate AI Review", type="primary", use_container_width=True):
+    if st.button("Generate AI Review", type="primary", width="stretch"):
         progress = st.progress(0, text="Preparing the current schedule...")
         progress.progress(20, text="Creating the deterministic draft...")
         progress.progress(45, text="Reviewing conflicts and task flexibility...")
@@ -1997,8 +2062,13 @@ with st.sidebar:
             f"{len(sidebar_owner.pets)} pet(s) · "
             f"{len(sidebar_owner.scheduler.tasks)} task(s)"
         )
-    ai_ready = st.session_state.get("ai_client") is not None
-    st.caption("AI review: ready" if ai_ready else "AI review: unavailable")
+    sidebar_client = st.session_state.get("ai_client")
+    if sidebar_client is None:
+        st.caption("AI review: unavailable")
+    else:
+        provider = getattr(sidebar_client, "provider", "ai")
+        model = getattr(sidebar_client, "model_name", "")
+        st.caption(f"AI review: ready · {provider} · {model}".rstrip(" ·"))
 
 
 section_renderers = {
@@ -2008,4 +2078,5 @@ section_renderers = {
     "Generate Schedule": render_schedule_section,
     "AI Review": render_ai_review_section,
 }
+_render_flash()
 section_renderers.get(active_section, render_owner_section)()

@@ -1,7 +1,7 @@
 """Unit tests for the pure display-logic helpers in app.py (Phase 6 UI).
 
 app.py is a Streamlit script, but the functions covered here
-(``_guardrail_summary``, ``_bounded_display_text``, ``_has_validated_move``,
+(``_bounded_display_text``, ``_has_validated_move``,
 ``_current_schedule_version_matches``) contain no widget rendering — they are
 plain data transforms that Streamlit's "bare mode" (running outside
 ``streamlit run``) lets us import and call directly, the same way the rest of
@@ -23,90 +23,8 @@ import pytest
 import streamlit as st
 
 import app
-from pawpal_system import Owner, Pet, Priority, Task
-from sentinel_models import ProposedChange, build_schedule_snapshot
-
-
-# ---------------------------------------------------------------------------
-# _guardrail_summary
-# ---------------------------------------------------------------------------
-
-
-def _all_check_names() -> list[str]:
-    return [name for name, _label in app._VALIDATOR_CHECK_LABELS]
-
-
-def test_guardrail_summary_all_pass():
-    checks = {name: True for name in _all_check_names()}
-    passed, total, failing = app._guardrail_summary(checks)
-    assert passed == total == len(checks)
-    assert failing == []
-
-
-def test_guardrail_summary_all_fail():
-    names = _all_check_names()
-    checks = {name: False for name in names}
-    passed, total, failing = app._guardrail_summary(checks)
-    assert passed == 0
-    assert total == len(names)
-    assert len(failing) == len(names)
-
-
-def test_guardrail_summary_mixed_pass_and_fail():
-    names = _all_check_names()
-    checks = {name: (i % 2 == 0) for i, name in enumerate(names)}
-    passed, total, failing = app._guardrail_summary(checks)
-    expected_passed = sum(1 for value in checks.values() if value is True)
-    assert passed == expected_passed
-    assert total == len(names)
-    assert len(failing) == len(names) - expected_passed
-
-
-def test_guardrail_summary_empty_dict():
-    assert app._guardrail_summary({}) == (0, 0, [])
-
-
-@pytest.mark.parametrize("bad_input", [None, [], "checks", 42, True, ()])
-def test_guardrail_summary_non_dict_input_is_safe(bad_input):
-    assert app._guardrail_summary(bad_input) == (0, 0, [])
-
-
-def test_guardrail_summary_unknown_key_counts_and_labels_it():
-    checks = {"schema_valid": True, "some_future_check": True}
-    passed, total, failing = app._guardrail_summary(checks)
-    assert total == 2
-    assert passed == 2
-    assert failing == []
-
-    checks_failing = {"schema_valid": True, "some_future_check": False}
-    passed, total, failing = app._guardrail_summary(checks_failing)
-    assert total == 2
-    assert passed == 1
-    assert failing == ["Some future check"]
-
-
-@pytest.mark.parametrize("truthy_non_bool", [1, "true", "True", 1.0])
-def test_guardrail_summary_non_bool_truthy_value_counts_as_failing(truthy_non_bool):
-    checks = {"schema_valid": truthy_non_bool}
-    passed, total, failing = app._guardrail_summary(checks)
-    assert passed == 0
-    assert total == 1
-    assert len(failing) == 1
-
-
-def test_guardrail_summary_none_value_counts_as_failing():
-    checks = {"schema_valid": None}
-    passed, total, failing = app._guardrail_summary(checks)
-    assert passed == 0
-    assert failing
-
-
-def test_guardrail_summary_matches_full_checklist_count():
-    # Sanity: summarizing the exact named-check set matches its own length,
-    # so the short summary and the full expander checklist can never disagree.
-    checks = {name: True for name in _all_check_names()}
-    _passed, total, _failing = app._guardrail_summary(checks)
-    assert total == len(app._VALIDATOR_CHECK_LABELS)
+from pawpal.domain import Owner, Pet, Priority, Task
+from pawpal.snapshot import ProposedChange, build_schedule_snapshot
 
 
 # ---------------------------------------------------------------------------

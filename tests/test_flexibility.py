@@ -1,7 +1,7 @@
 import unittest
 from datetime import time as Time, date
 
-from pawpal_system import Flexibility, Pet, Priority, Task, resolve_flexibility
+from pawpal.domain import Flexibility, Pet, Priority, Task, resolve_flexibility
 
 
 def make_pet(name="Mochi"):

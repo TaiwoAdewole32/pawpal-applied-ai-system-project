@@ -1,5 +1,5 @@
 from datetime import time, date
-from pawpal_system import Pet, Priority, Task, Owner
+from pawpal.domain import Pet, Priority, Task, Owner
 
 
 def print_task_list(label: str, tasks: list) -> None:

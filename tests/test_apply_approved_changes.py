@@ -3,9 +3,9 @@ import tempfile
 import unittest
 from datetime import time as Time
 
-from pawpal_system import Owner, Pet, Priority, Task
-from sentinel_models import ProposedChange, build_schedule_snapshot
-from schedule_validator import (
+from pawpal.domain import Owner, Pet, Priority, Task
+from pawpal.snapshot import ProposedChange, build_schedule_snapshot
+from pawpal.validator import (
     InvalidProposalError,
     StaleScheduleError,
     apply_approved_changes,

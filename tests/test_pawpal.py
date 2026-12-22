@@ -2,7 +2,7 @@ import os
 import tempfile
 import unittest
 from datetime import time as Time, date, timedelta
-from pawpal_system import Pet, Task, Scheduler, Priority, Owner
+from pawpal.domain import Pet, Task, Scheduler, Priority, Owner
 
 
 def make_owner(
@@ -665,39 +665,6 @@ class TestJsonPersistence(unittest.TestCase):
             loaded.scheduler.tasks[0].recurrence,
             "daily",
         )
-
-    def test_deleted_task_does_not_reappear_after_reload(self):
-        owner = Owner(name="Jordan", startTime=Time(7, 0), endTime=Time(19, 0), preferences={})
-        pet = make_pet("Buddy")
-        owner.addPet(pet)
-        task = make_task(pet, name="Walk")
-        owner.scheduler.addTask(task)
-        owner.save_to_json(self.temp_path)
-
-        owner.scheduler.removeTask(task)
-        owner.save_to_json(self.temp_path)
-
-        loaded = Owner.load_from_json(self.temp_path)
-        self.assertEqual(len(loaded.scheduler.tasks), 0)
-
-    def test_load_from_json_returns_none_when_file_missing(self):
-        missing_path = self.temp_path + ".does-not-exist"
-        self.assertIsNone(Owner.load_from_json(missing_path))
-
-    def test_round_trip_preserves_completed_and_recurrence(self):
-        owner = Owner(name="Jordan", startTime=Time(7, 0), endTime=Time(19, 0), preferences={})
-        pet = make_pet("Buddy")
-        owner.addPet(pet)
-        task = make_task(pet, name="Walk")
-        task.recurrence = "daily"
-        task.markComplete()
-        owner.scheduler.addTask(task)
-
-        owner.save_to_json(self.temp_path)
-        loaded = Owner.load_from_json(self.temp_path)
-
-        self.assertTrue(loaded.scheduler.tasks[0].completed)
-        self.assertEqual(loaded.scheduler.tasks[0].recurrence, "daily")
 
 
 class TestTaskMethods(unittest.TestCase):

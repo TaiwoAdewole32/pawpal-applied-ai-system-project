@@ -7,6 +7,13 @@ import json
 import os
 import uuid
 
+from pawpal._util import intervals_overlap, minutes_since_midnight
+from pawpal.persistence import atomic_write_json
+
+
+class CorruptDataError(Exception):
+    """Raised when a data file exists but cannot be parsed into an Owner."""
+
 
 class Priority(str, Enum):
     LOW    = "low"
@@ -211,7 +218,7 @@ class Task:
         """Mark this task as completed by setting completed to True."""
         self.completed = True
 
-    def updateTask(self, field_name: str, value: int) -> None:
+    def updateTask(self, field_name: str, value: Any) -> None:
         """Update a single task field by name if it exists on the task."""
         if field_name not in self.EDITABLE_FIELDS:
             allowed = ", ".join(sorted(self.EDITABLE_FIELDS))
@@ -358,13 +365,12 @@ class Scheduler:
         """Fit today's pending tasks by priority within the available time window."""
         self.planGenerated = True
         today = datetime.today()
-        #Creates a listt of tasks that are allowed to be scheduled
+        # Tasks that are allowed to be scheduled that are allowed to be scheduled
         eligible = [t for t in self.tasks if not t.completed and t.dueDate <= today.date()]
         sorted_tasks = self.sortTasksByPriority(eligible)
         self.dailyPlan = []
         self.unscheduledTasks = []
         remaining = self.timeAvailable
-        self.dailyPlan = self.sort_by_time(self.dailyPlan)
 
         window_end: Optional[datetime] = None
         #If the owner has a start time, calculate the end of the available window (may roll past midnight)
@@ -437,61 +443,53 @@ class Scheduler:
             self.addTask(next_task)
         return next_task
 
+    def _overlapping_pairs(self) -> list[tuple[Task, Task]]:
+        """Every pair of pending tasks on the same due date whose windows overlap.
+
+        Tasks on different dates (e.g. tomorrow's recurring occurrence) can never
+        conflict, so they are not compared.
+        """
+        pending = [task for task in self.tasks if not task.completed]
+        pairs: list[tuple[Task, Task]] = []
+        for i, task_a in enumerate(pending):
+            for task_b in pending[i + 1:]:
+                if task_a.dueDate != task_b.dueDate:
+                    continue
+                if intervals_overlap(
+                    minutes_since_midnight(task_a.preferredTime), task_a.durationMinutes,
+                    minutes_since_midnight(task_b.preferredTime), task_b.durationMinutes,
+                ):
+                    pairs.append((task_a, task_b))
+        return pairs
+
     def detectConflicts(self) -> list[Task]:
         """Return all tasks whose time windows overlap with at least one other task."""
         conflicts: dict[str, Task] = {}
-        today = datetime.today()
-
-        for i, task_a in enumerate(self.tasks):
-            if task_a.completed:
-                continue
-            start_a = datetime.combine(today, task_a.preferredTime)
-            end_a = start_a + timedelta(minutes=task_a.durationMinutes)
-
-            for task_b in self.tasks[i + 1:]:
-                # Compare task_a only with tasks after it
-                if task_b.completed:
-                    continue
-                start_b = datetime.combine(today, task_b.preferredTime)
-                end_b = start_b + timedelta(minutes=task_b.durationMinutes)
-
-                #If Task A starts before Task B ends and Task B starts before Task A ends, then they overlap
-                if start_a < end_b and start_b < end_a:
-                    conflicts[task_a.taskId] = task_a
-                    conflicts[task_b.taskId] = task_b
-
+        for task_a, task_b in self._overlapping_pairs():
+            conflicts[task_a.taskId] = task_a
+            conflicts[task_b.taskId] = task_b
         return list(conflicts.values())
 
     def getConflictWarnings(self) -> list[str]:
         """Return a warning string for every overlapping task pair, noting whether it is same-pet or cross-pet."""
         warnings: list[str] = []
         today = datetime.today()
-
-        for i, task_a in enumerate(self.tasks):
-            if task_a.completed:
-                continue
+        for task_a, task_b in self._overlapping_pairs():
             start_a = datetime.combine(today, task_a.preferredTime)
-            end_a   = start_a + timedelta(minutes=task_a.durationMinutes)
-
-            for task_b in self.tasks[i + 1:]:
-                if task_b.completed:
-                    continue
-                start_b = datetime.combine(today, task_b.preferredTime)
-                end_b   = start_b + timedelta(minutes=task_b.durationMinutes)
-
-                if start_a < end_b and start_b < end_a:
-                    conflict_type = (
-                        "same-pet" if task_a.pet.name == task_b.pet.name else "cross-pet"
-                    )
-                    warnings.append(
-                        f"WARNING [{conflict_type}] "
-                        f"'{task_a.taskName}' ({task_a.pet.name}, "
-                        f"{format_time(start_a.time())}–{format_time(end_a.time())}) "
-                        f"overlaps with "
-                        f"'{task_b.taskName}' ({task_b.pet.name}, "
-                        f"{format_time(start_b.time())}–{format_time(end_b.time())})"
-                    )
-
+            end_a = start_a + timedelta(minutes=task_a.durationMinutes)
+            start_b = datetime.combine(today, task_b.preferredTime)
+            end_b = start_b + timedelta(minutes=task_b.durationMinutes)
+            conflict_type = (
+                "same-pet" if task_a.pet.name == task_b.pet.name else "cross-pet"
+            )
+            warnings.append(
+                f"WARNING [{conflict_type}] "
+                f"'{task_a.taskName}' ({task_a.pet.name}, "
+                f"{format_time(start_a.time())}–{format_time(end_a.time())}) "
+                f"overlaps with "
+                f"'{task_b.taskName}' ({task_b.pet.name}, "
+                f"{format_time(start_b.time())}–{format_time(end_b.time())})"
+            )
         return warnings
 
     def explainPlan(self) -> str:
@@ -598,9 +596,9 @@ class Owner:
         """Return the number of minutes the owner has available for pet care."""
         return self.availableMinutes
 
-    def save_to_json(self, filepath: str = "data.json") -> None:
-        """Persist this owner, its pets, and its scheduler's tasks to a JSON file."""
-        data = {
+    def to_dict(self) -> dict[str, Any]:
+        """Return the JSON-serializable shape persisted to disk."""
+        return {
             "name": self.name,
             "startTime": self.startTime.isoformat(),
             "endTime": self.endTime.isoformat(),
@@ -608,20 +606,32 @@ class Owner:
             "pets": [pet.to_dict() for pet in self.pets],
             "tasks": [task.to_dict() for task in self.scheduler.tasks],
         }
-        with open(filepath, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2)
+
+    def save_to_json(self, filepath: str = "data.json") -> None:
+        """Atomically persist this owner, its pets, and its tasks to a JSON file."""
+        atomic_write_json(filepath, self.to_dict())
 
     @staticmethod
     def load_from_json(filepath: str = "data.json") -> Optional[Owner]:
-        """Rebuild an Owner (with pets and tasks) from a JSON file, or None if it's missing/unreadable."""
+        """Rebuild an Owner (with pets and tasks) from a JSON file.
+
+        Returns None when the file does not exist. Raises CorruptDataError when
+        it exists but cannot be read or parsed, so callers never mistake a
+        damaged file for "no data yet" and overwrite it.
+        """
         if not os.path.exists(filepath):
             return None
         try:
             with open(filepath, "r", encoding="utf-8") as f:
                 data = json.load(f)
-        except (json.JSONDecodeError, OSError):
-            return None
+            return Owner._from_dict(data)
+        except (json.JSONDecodeError, OSError, KeyError, TypeError, ValueError, AttributeError) as exc:
+            raise CorruptDataError(
+                f"{filepath} could not be loaded ({type(exc).__name__})."
+            ) from exc
 
+    @staticmethod
+    def _from_dict(data: dict[str, Any]) -> Owner:
         owner = Owner(
             name=data["name"],
             startTime=Time.fromisoformat(data["startTime"]),

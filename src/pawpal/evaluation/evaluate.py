@@ -5,11 +5,11 @@ fixed set of scenarios in `data/evaluation_scenarios.json` using a canned,
 deterministic AI client -- no API key or network access required. This is the
 reproducible reliability evidence used for grading and regression checking.
 
-Live mode runs the same scenarios through the real Gemini client to produce a
-sanitized, structured record of actual model behavior. It is optional,
+Live mode runs the same scenarios through the configured provider (Claude or
+Gemini) to produce a sanitized, structured record of actual model behavior. It is optional,
 non-deterministic by nature, and never replaces fixture-mode evidence.
 
-This script never touches the project's real `data.json` or the committed
+This script never touches the project's real `data.json` or the local
 `logs/runtime_agent_runs.jsonl` -- every `PawPalSentinel` instance here is
 built with `enable_logging=False`, and the one scenario that calls `approve()`
 is given a throwaway temporary file path.
@@ -22,15 +22,20 @@ import json
 import os
 import sys
 import tempfile
-from datetime import date, datetime, time as Time, timezone
+from datetime import date, datetime, time as Time
 from pathlib import Path
 from typing import Callable
 
-from ai_client import AIConfigError, GeminiAIClient
-from pawpal_system import Owner, Pet, Task
-from plan_critic import CRITIC_PROMPT_VERSION
-from repair_agent import REPAIR_PROMPT_VERSION
-from sentinel_service import ApprovalStatus, PawPalSentinel, WorkflowStatus
+from dotenv import load_dotenv
+
+from pawpal._util import iso_utc as _iso_utc, utc_now as _utc_now
+
+from pawpal.ai.base import AIClient, AIConfigError
+from pawpal.ai.factory import create_ai_client
+from pawpal.domain import Owner, Pet, Task
+from pawpal.agents.critic import CRITIC_PROMPT_VERSION
+from pawpal.agents.repair import REPAIR_PROMPT_VERSION
+from pawpal.sentinel import ApprovalStatus, PawPalSentinel, WorkflowStatus
 
 DEFAULT_SCENARIOS_PATH = "data/evaluation_scenarios.json"
 DEFAULT_FIXTURE_REPORT = "reports/fixture_evaluation.json"
@@ -54,16 +59,6 @@ _REQUIRED_OWNER_FIELDS = {"name", "startTime", "endTime"}
 
 class ScenarioDefinitionError(Exception):
     """A scenario's own shape is invalid -- a harness/data problem, not an AI or validator outcome."""
-
-
-def _utc_now() -> datetime:
-    return datetime.now(timezone.utc)
-
-
-def _iso_utc(value: datetime) -> str:
-    if value.tzinfo is None:
-        value = value.replace(tzinfo=timezone.utc)
-    return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 def _load_scenario_file(scenarios_path: str) -> list[dict]:
@@ -210,7 +205,13 @@ class ScenarioAIClient:
             raise ScenarioDefinitionError(f"Unknown __exception__ marker '{exc_name}'.")
         return value
 
-    def generate_json(self, system_prompt: str, user_payload: dict) -> object:
+    def generate_json(
+        self,
+        system_prompt: str,
+        user_payload: dict,
+        *,
+        json_schema: dict | None = None,
+    ) -> object:
         self.calls.append((system_prompt, user_payload))
         if isinstance(user_payload, dict) and "deterministic_evidence" in user_payload:
             return self._resolve(self.critic_response)
@@ -519,18 +520,20 @@ def run_live_mode(
     report_path: str = DEFAULT_LIVE_REPORT,
     *,
     limit: int = DEFAULT_LIVE_LIMIT,
-    api_key: str | None = None,
-    model_name: str | None = None,
+    provider: str | None = None,
+    client: AIClient | None = None,
     clock: Callable[[], datetime] = _utc_now,
 ) -> dict:
-    """Run a small subset of scenarios through the real Gemini model.
+    """Run a small subset of scenarios through a real provider model.
 
+    ``provider`` selects ``anthropic`` or ``gemini`` (default: environment).
+    ``client`` injects a ready client, which tests use to avoid the network.
     Never compares against `expected.workflow_status` -- live model output is
     not deterministic. Fails gracefully (no exception) when the AI client
-    cannot be configured, most commonly a missing GEMINI_API_KEY.
+    cannot be configured, most commonly a missing API key.
     """
     try:
-        client = GeminiAIClient(api_key=api_key, model_name=model_name)
+        client = client if client is not None else create_ai_client(provider)
     except AIConfigError as exc:
         return {
             "ok": False,
@@ -676,6 +679,7 @@ def print_summary(report: dict) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    load_dotenv()  # live mode reads API keys from .env, like the Streamlit app
     parser = argparse.ArgumentParser(description="PawPal Sentinel evaluation harness (Phase 7).")
     parser.add_argument("--mode", choices=["fixture", "live"], default="fixture")
     parser.add_argument("--scenarios", default=DEFAULT_SCENARIOS_PATH)
@@ -685,6 +689,12 @@ def main(argv: list[str] | None = None) -> int:
         type=int,
         default=DEFAULT_LIVE_LIMIT,
         help="Live mode only: maximum scenarios to send to the real model.",
+    )
+    parser.add_argument(
+        "--provider",
+        choices=["anthropic", "gemini"],
+        default=None,
+        help="Live mode only: AI provider (default: PAWPAL_AI_PROVIDER or whichever key is set).",
     )
     args = parser.parse_args(argv)
 
@@ -697,7 +707,12 @@ def main(argv: list[str] | None = None) -> int:
         return 1 if report["scenario_errors"] else 0
 
     report_path = args.report or DEFAULT_LIVE_REPORT
-    report = run_live_mode(scenarios_path=args.scenarios, report_path=report_path, limit=args.limit)
+    report = run_live_mode(
+        scenarios_path=args.scenarios,
+        report_path=report_path,
+        limit=args.limit,
+        provider=args.provider,
+    )
     print_summary(report)
     return 0 if report.get("ok", False) else 1
 

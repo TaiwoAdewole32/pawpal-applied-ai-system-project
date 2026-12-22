@@ -18,7 +18,7 @@ scenarios already committed in `data/evaluation_scenarios.json`:
 
 Fixture mode requires no API key and is fully reproducible -- it never calls
 an LLM. Live mode (optional) sends the literal baseline prompt and the real
-`REPAIR_AGENT_SYSTEM_PROMPT` to one Gemini call each per scenario, using an
+`REPAIR_AGENT_SYSTEM_PROMPT` to one model call each per scenario, using an
 identical payload shape so the prompt text is the only independent variable,
 then measures both raw results the same way. Live mode never replaces
 fixture-mode numbers as the reproducible evidence, matching the same
@@ -29,21 +29,26 @@ from __future__ import annotations
 
 import argparse
 import sys
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
-from ai_client import AIConfigError, GeminiAIClient
-from evaluate import (
+from dotenv import load_dotenv
+
+from pawpal._util import iso_utc as _iso_utc, utc_now as _utc_now
+
+from pawpal.ai.base import AIClient, AIConfigError
+from pawpal.ai.factory import create_ai_client
+from pawpal.evaluation.evaluate import (
     DEFAULT_SCENARIOS_PATH,
     ScenarioDefinitionError,
     _build_owner_from_scenario,
     _load_scenario_file,
     _write_report,
 )
-from repair_agent import REPAIR_AGENT_SYSTEM_PROMPT, REPAIR_PROMPT_VERSION
-from schedule_validator import ScheduleValidator
-from sentinel_models import (
+from pawpal.agents.repair import REPAIR_AGENT_SYSTEM_PROMPT, REPAIR_PROMPT_VERSION
+from pawpal.validator import ScheduleValidator
+from pawpal.snapshot import (
     AIResponseValidationError,
     CriticResult,
     RepairResult,
@@ -140,16 +145,6 @@ _BASELINE_RESPONSES: dict[str, dict] = {
         "summary": "Reschedule the grooming session.",
     },
 }
-
-
-def _utc_now() -> datetime:
-    return datetime.now(timezone.utc)
-
-
-def _iso_utc(value: datetime) -> str:
-    if value.tzinfo is None:
-        value = value.replace(tzinfo=timezone.utc)
-    return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 def _measure(snapshot, raw_response: object) -> dict:
@@ -270,18 +265,20 @@ def run_fixture_comparison(
 def run_live_comparison(
     scenarios_path: str = DEFAULT_SCENARIOS_PATH,
     *,
-    api_key: str | None = None,
-    model_name: str | None = None,
+    provider: str | None = None,
+    client: AIClient | None = None,
     clock: Callable[[], datetime] = _utc_now,
 ) -> dict:
-    """Compare baseline vs specialized repair proposals using the real Gemini model.
+    """Compare baseline vs specialized repair proposals using a real provider model.
 
     Sends the identical payload shape to both prompts so the prompt text is
-    the only independent variable. Fails gracefully (no exception) when the
-    AI client cannot be configured, most commonly a missing GEMINI_API_KEY.
+    the only independent variable. No structured-output schema is sent here,
+    so the comparison measures the prompts alone. Fails gracefully (no
+    exception) when the AI client cannot be configured, most commonly a
+    missing API key.
     """
     try:
-        client = GeminiAIClient(api_key=api_key, model_name=model_name)
+        client = client if client is not None else create_ai_client(provider)
     except AIConfigError as exc:
         return {"ok": False, "mode": "live", "generated_at": _iso_utc(clock()), "message": str(exc)}
 
@@ -434,6 +431,7 @@ def print_comparison(report: dict) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    load_dotenv()  # live mode reads API keys from .env, like the Streamlit app
     parser = argparse.ArgumentParser(
         description="PawPal Sentinel Phase 7.4 baseline-vs-specialized prompt comparison."
     )
@@ -441,12 +439,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--scenarios", default=DEFAULT_SCENARIOS_PATH)
     parser.add_argument("--report-json", default=DEFAULT_REPORT_JSON)
     parser.add_argument("--report-md", default=DEFAULT_REPORT_MD)
+    parser.add_argument("--provider", choices=["anthropic", "gemini"], default=None)
     args = parser.parse_args(argv)
 
     if args.mode == "fixture":
         report = run_fixture_comparison(scenarios_path=args.scenarios)
     else:
-        report = run_live_comparison(scenarios_path=args.scenarios)
+        report = run_live_comparison(scenarios_path=args.scenarios, provider=args.provider)
 
     print_comparison(report)
     if not report.get("ok", False):

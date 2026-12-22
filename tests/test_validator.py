@@ -20,9 +20,9 @@ than reusing one single profile throughout the file.
 import unittest
 from datetime import time as Time
 
-from pawpal_system import Owner, Pet, Priority, Task
-from sentinel_models import ScheduleSnapshot, TaskSnapshot, build_schedule_snapshot
-from schedule_validator import ScheduleValidator
+from pawpal.domain import Owner, Pet, Priority, Task
+from pawpal.snapshot import ScheduleSnapshot, TaskSnapshot, build_schedule_snapshot
+from pawpal.validator import ScheduleValidator
 
 
 # --- Shared low-level helpers -------------------------------------------------

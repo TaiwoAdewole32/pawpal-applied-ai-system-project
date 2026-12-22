@@ -1,0 +1,48 @@
+[project]
+name = "pawpal"
+version = "2.0.0"
+description = "PawPal Sentinel: a pet-care scheduler with a provider-agnostic AI review layer guarded by deterministic validation and human approval."
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "streamlit>=1.60.0",
+    "pandas>=3.0.5",
+    "python-dotenv>=1.2.2",
+    "anthropic>=2.24.0",
+    "google-genai>=2.15.0",
+]
+
+[project.scripts]
+pawpal-eval = "pawpal.evaluation.evaluate:main"
+pawpal-compare = "pawpal.evaluation.prompt_comparison:main"
+pawpal-demo = "pawpal.demo:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.1.1",
+    "pytest-cov>=6.0",
+]
+
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/pawpal"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# "." lets tests import the root-level Streamlit entry point (app.py).
+pythonpath = ["src", "."]
+addopts = ["-ra", "--strict-markers"]
+markers = [
+    "live: calls a real LLM provider (needs API keys, costs money); deselected by default via -m 'not live'",
+]
+filterwarnings = [
+    # Importing app.py outside `streamlit run` emits harmless bare-mode warnings.
+    "ignore::UserWarning:streamlit.*",
+]
+
+[tool.coverage.run]
+source = ["pawpal"]
+branch = true

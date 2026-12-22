@@ -1,8 +1,8 @@
 import unittest
 from datetime import time as Time, date
 
-from pawpal_system import Owner, Pet, Priority, Task
-from sentinel_models import build_schedule_snapshot
+from pawpal.domain import Owner, Pet, Priority, Task
+from pawpal.snapshot import build_schedule_snapshot
 
 
 def make_owner(start=Time(7, 0), end=Time(19, 0)):

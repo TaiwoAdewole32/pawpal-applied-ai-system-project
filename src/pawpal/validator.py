@@ -10,17 +10,18 @@ changes only preferred times, and persists atomically.
 
 from __future__ import annotations
 
-import json
 import os
 import re
-import tempfile
 from dataclasses import dataclass, replace
 from datetime import datetime
-from pathlib import Path
 from collections.abc import Sequence
 
-from pawpal_system import FIXED_TASK_TYPES, Owner
-from sentinel_models import (
+from pawpal._util import hhmm_to_minutes, intervals_overlap
+from pawpal.domain import FIXED_TASK_TYPES, Owner
+from pawpal.persistence import atomic_write_json
+from pawpal.snapshot import (
+    ALLOWED_REPAIR_ACTIONS,
+    MAX_REASON_LENGTH,
     ProposedChange,
     ScheduleSnapshot,
     TaskSnapshot,
@@ -28,9 +29,8 @@ from sentinel_models import (
     build_schedule_snapshot,
 )
 
-ALLOWED_ACTIONS = {"move", "keep", "defer_for_review"}
+ALLOWED_ACTIONS = frozenset(ALLOWED_REPAIR_ACTIONS)
 ALLOWED_CHANGE_FIELDS = {"task_id", "action", "original_time", "new_time", "reason"}
-MAX_REASON_LENGTH = 500
 
 # Strict zero-padded 24-hour HH:MM. Rejects "7:00", "7 PM", "19:75", "24:00", etc.
 _TIME_PATTERN = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
@@ -42,29 +42,25 @@ class Conflict:
     task_id_b: str
 
 
-def _time_to_minutes(value: str) -> int:
-    hours, minutes = value.split(":")
-    return int(hours) * 60 + int(minutes)
-
-
 def find_conflicts(tasks: tuple[TaskSnapshot, ...]) -> list[Conflict]:
-    """Pure helper: which task pairs in this candidate list overlap in time.
+    """Pure helper: which same-day task pairs in this candidate list overlap.
 
-    Mirrors Scheduler.detectConflicts()'s existing overlap math (same
-    time-of-day comparison, due_date-agnostic) but works on snapshots so it
-    never touches Scheduler.tasks.
+    Shares Scheduler's overlap rule (``intervals_overlap``) and, like it, only
+    compares tasks with the same due date, so a future recurring occurrence
+    can never be reported as conflicting with today's plan. Works on
+    snapshots so it never touches Scheduler.tasks.
     """
-    parsed = [
-        (_time_to_minutes(t.preferred_time), t.duration_minutes, t.task_id)
-        for t in tasks
-    ]
     conflicts: list[Conflict] = []
-    for i, (start_a, duration_a, id_a) in enumerate(parsed):
-        end_a = start_a + duration_a
-        for start_b, duration_b, id_b in parsed[i + 1:]:
-            end_b = start_b + duration_b
-            if start_a < end_b and start_b < end_a:
-                conflicts.append(Conflict(task_id_a=id_a, task_id_b=id_b))
+    for i, task_a in enumerate(tasks):
+        start_a = hhmm_to_minutes(task_a.preferred_time)
+        for task_b in tasks[i + 1:]:
+            if task_a.due_date != task_b.due_date:
+                continue
+            if intervals_overlap(
+                start_a, task_a.duration_minutes,
+                hhmm_to_minutes(task_b.preferred_time), task_b.duration_minutes,
+            ):
+                conflicts.append(Conflict(task_id_a=task_a.task_id, task_id_b=task_b.task_id))
     return conflicts
 
 class SentinelApplyError(Exception):
@@ -121,55 +117,14 @@ def _validate_apply_inputs(
     return normalized
 
 
-def _owner_payload(owner: Owner) -> dict[str, object]:
-    """Build the same JSON shape as Owner.save_to_json without mutating the owner."""
-    return {
-        "name": owner.name,
-        "startTime": owner.startTime.isoformat(),
-        "endTime": owner.endTime.isoformat(),
-        "preferences": owner.preferences,
-        "pets": [pet.to_dict() for pet in owner.pets],
-        "tasks": [task.to_dict() for task in owner.scheduler.tasks],
-    }
-
-
 def _atomic_save_owner(owner: Owner, data_file: str | os.PathLike[str]) -> None:
-    """Write owner data to a temporary sibling and atomically replace the target.
-
-    The original file is not truncated if serialization or replacement fails.
-    This function intentionally performs no live task mutation.
-    """
-    target = Path(os.fspath(data_file))
-    parent = target.parent if str(target.parent) else Path(".")
-    temp_name: str | None = None
+    """Persist owner data atomically; never truncates the original on failure."""
     try:
-        parent.mkdir(parents=True, exist_ok=True)
-        payload = _owner_payload(owner)
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            newline="\n",
-            dir=parent,
-            prefix=f".{target.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as stream:
-            temp_name = stream.name
-            json.dump(payload, stream, indent=2, ensure_ascii=False, allow_nan=False)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temp_name, target)
-        temp_name = None
+        atomic_write_json(data_file, owner.to_dict())
     except (OSError, TypeError, ValueError) as exc:
         raise PersistenceApplyError(
             f"Approved changes could not be saved safely ({type(exc).__name__})."
         ) from None
-    finally:
-        if temp_name is not None:
-            try:
-                os.unlink(temp_name)
-            except OSError:
-                pass
 
 
 def apply_approved_changes(
@@ -195,16 +150,7 @@ def apply_approved_changes(
             "The schedule changed since this proposal was reviewed — request a new review."
         )
 
-    proposal_dicts = [
-        {
-            "task_id": change.task_id,
-            "action": change.action,
-            "original_time": change.original_time,
-            "new_time": change.new_time,
-            "reason": change.reason,
-        }
-        for change in normalized_changes
-    ]
+    proposal_dicts = [change.to_dict() for change in normalized_changes]
     result = ScheduleValidator().validate(current_snapshot, proposal_dicts)
     if not result.valid:
         raise InvalidProposalError(result.errors)
@@ -272,8 +218,8 @@ class ScheduleValidator:
         window_ok = True
         avail_start = avail_end = None
         try:
-            avail_start = _time_to_minutes(snapshot.availability_start)
-            avail_end = _time_to_minutes(snapshot.availability_end)
+            avail_start = hhmm_to_minutes(snapshot.availability_start)
+            avail_end = hhmm_to_minutes(snapshot.availability_end)
         except (ValueError, AttributeError):
             window_ok = False
             errors.append("Owner availability window is malformed.")
@@ -411,7 +357,7 @@ class ScheduleValidator:
                 inside_availability = False
                 continue
 
-            start_minutes = _time_to_minutes(new_time)
+            start_minutes = hhmm_to_minutes(new_time)
             end_minutes = start_minutes + snap_task.duration_minutes
             if not (avail_start <= start_minutes and end_minutes <= avail_end):
                 errors.append(f"{label}: proposed time {new_time} falls outside owner availability.")

@@ -14,11 +14,14 @@ from __future__ import annotations
 import json
 import math
 import os
-from datetime import datetime, timezone
+from datetime import datetime
+
+from pawpal._util import iso_utc, utc_now
 from pathlib import Path
 from typing import Callable, Mapping
 
 DEFAULT_RUNTIME_LOG_PATH = "logs/runtime_agent_runs.jsonl"
+LOG_PATH_ENV = "PAWPAL_LOG_PATH"
 MAX_LOG_RECORD_BYTES = 100_000
 MAX_LOG_TEXT_CHARS = 500
 MAX_VALIDATOR_ERRORS_PER_ATTEMPT = 30
@@ -28,16 +31,13 @@ class AgentLogError(RuntimeError):
     """Raised when a structured agent record cannot be safely written."""
 
 
-def _utc_now() -> datetime:
-    return datetime.now(timezone.utc)
+_utc_now = utc_now
 
 
 def _iso_utc(value: datetime) -> str:
     if not isinstance(value, datetime):
         raise AgentLogError("Logger clock must return a datetime value.")
-    if value.tzinfo is None:
-        value = value.replace(tzinfo=timezone.utc)
-    return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    return iso_utc(value)
 
 
 def _safe_text(value: object, *, default: str = "") -> str:
@@ -175,8 +175,35 @@ def build_agent_run_record(
             getattr(run, "repair_attempts", ())
         ),
         "final_status": status,
+        "run_id": _safe_text(getattr(run, "run_id", None)) or None,
+        "ai_calls": _ai_call_records(getattr(run, "ai_calls", ())),
     }
     return record
+
+
+def _ai_call_records(calls: object) -> list[dict[str, object]]:
+    """Allowlisted per-call metadata: provider, model, latency, tokens, ids.
+
+    Never includes prompt or response text.
+    """
+    records: list[dict[str, object]] = []
+    for call in calls or ():
+        to_dict = getattr(call, "to_dict", None)
+        if not callable(to_dict):
+            continue
+        raw = to_dict()
+        records.append(
+            {
+                "provider": _safe_text(raw.get("provider")) or None,
+                "model": _safe_text(raw.get("model")) or None,
+                "latency_ms": raw.get("latency_ms") if isinstance(raw.get("latency_ms"), int) else None,
+                "input_tokens": raw.get("input_tokens") if isinstance(raw.get("input_tokens"), int) else None,
+                "output_tokens": raw.get("output_tokens") if isinstance(raw.get("output_tokens"), int) else None,
+                "request_id": _safe_text(raw.get("request_id")) or None,
+                "stop_reason": _safe_text(raw.get("stop_reason")) or None,
+            }
+        )
+    return records
 
 
 def _decision_change_records(result: object) -> tuple[list[str], list[str]]:
@@ -263,10 +290,14 @@ class AgentLogger:
 
     def __init__(
         self,
-        log_path: str | os.PathLike[str] = DEFAULT_RUNTIME_LOG_PATH,
+        log_path: str | os.PathLike[str] | None = None,
         *,
         clock: Callable[[], datetime] = _utc_now,
     ) -> None:
+        if log_path is None:
+            # Resolved at construction time so deployments (and the test
+            # suite) can redirect logs with PAWPAL_LOG_PATH.
+            log_path = os.getenv(LOG_PATH_ENV) or DEFAULT_RUNTIME_LOG_PATH
         if not isinstance(log_path, (str, os.PathLike)):
             raise TypeError("log_path must be a string or path-like value.")
         path_text = os.fspath(log_path)

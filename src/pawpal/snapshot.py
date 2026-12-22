@@ -15,7 +15,7 @@ from enum import Enum
 from typing import TYPE_CHECKING, Any, Iterable, Mapping, Optional
 
 if TYPE_CHECKING:
-    from pawpal_system import Owner
+    from pawpal.domain import Owner
 
 
 # ---------------------------------------------------------------------------
@@ -56,6 +56,16 @@ class ProposedChange:
     new_time: Optional[str]
     reason: str
 
+    def to_dict(self) -> dict[str, Optional[str]]:
+        """The raw shape the model returns and ScheduleValidator accepts."""
+        return {
+            "task_id": self.task_id,
+            "action": self.action,
+            "original_time": self.original_time,
+            "new_time": self.new_time,
+            "reason": self.reason,
+        }
+
 
 @dataclass
 class ValidationResult:
@@ -93,6 +103,10 @@ class IssueType(str, Enum):
     CAPACITY_LIMIT = "capacity_limit"
     CARE_RULE_VIOLATION = "care_rule_violation"
 
+
+# The only repair actions PawPal ever accepts (enforced by ScheduleValidator
+# and advertised to providers through the structured-output schema).
+ALLOWED_REPAIR_ACTIONS = ("move", "keep", "defer_for_review")
 
 MAX_CRITIC_ISSUES = 20
 MAX_TASK_IDS_PER_ISSUE = 20
@@ -505,16 +519,7 @@ class RepairResult:
 
     def to_dict(self) -> dict[str, object]:
         return {
-            "proposed_changes": [
-                {
-                    "task_id": change.task_id,
-                    "action": change.action,
-                    "original_time": change.original_time,
-                    "new_time": change.new_time,
-                    "reason": change.reason,
-                }
-                for change in self.proposed_changes
-            ],
+            "proposed_changes": [change.to_dict() for change in self.proposed_changes],
             "summary": self.summary,
         }
 
