@@ -23,158 +23,6 @@ def _load_env_file() -> None:
             os.environ[name] = value
 
 
-_load_env_file()
-
-# "locked": the sidebar stays open on desktop with no collapse control, so it
-# can never be closed and lost. (It still collapses on narrow mobile screens.)
-st.set_page_config(
-    page_title="PawPal+",
-    page_icon="🐾",
-    layout="wide",
-    initial_sidebar_state="locked",
-)
-st.title("🐾 PawPal+")
-
-# ── Cosmetic-only styling ────────────────────────────────────────────────────
-# Scoped to (1) the two primary action buttons (Generate Schedule / Generate AI
-# Review are the only `type="primary"` buttons in the app) and (2) sidebar text
-# sizing. Purely visual: no widget keys, layout widths, or logic are touched.
-st.markdown(
-    """
-    <style>
-    /* Hide Streamlit's built-in chrome: the colored top decoration bar,
-       the hamburger/menu toolbar, and the running-status widget. */
-    div[data-testid="stDecoration"],
-    div[data-testid="stToolbar"],
-    div[data-testid="stStatusWidget"],
-    #MainMenu {
-        display: none !important;
-    }
-
-    /* Generate Schedule / Generate AI Review: make the primary CTA green */
-    button[kind="primary"] {
-        background-color: #2e7d32 !important;
-        border-color: #2e7d32 !important;
-        color: #ffffff !important;
-    }
-    button[kind="primary"]:hover {
-        background-color: #1b5e20 !important;
-        border-color: #1b5e20 !important;
-        color: #ffffff !important;
-    }
-    button[kind="primary"]:active,
-    button[kind="primary"]:focus {
-        background-color: #1b5e20 !important;
-        border-color: #1b5e20 !important;
-        color: #ffffff !important;
-    }
-
-    /* Sidebar: fixed width. Streamlit always attaches a drag handle to the
-       sidebar edge; hide it and disable its hit area so the width can't be
-       changed. */
-    section[data-testid="stSidebar"] [data-testid="stSidebarResizeHandle"],
-    section[data-testid="stSidebar"] div:has(> [data-testid="stSidebarResizeHandle"]) {
-        display: none !important;
-        pointer-events: none !important;
-    }
-
-    /* Sidebar: larger text that better fills the existing (fixed) sidebar
-       width, without changing the sidebar's own size. */
-    section[data-testid="stSidebar"] h1 {
-        font-size: 2rem !important;
-    }
-    section[data-testid="stSidebar"] p,
-    section[data-testid="stSidebar"] label,
-    section[data-testid="stSidebar"] span,
-    section[data-testid="stSidebar"] .stMarkdown,
-    section[data-testid="stSidebar"] .stCaption {
-        font-size: 1.15rem !important;
-        line-height: 1.5 !important;
-    }
-
-    /* Sidebar navigation: icon-over-label buttons that fill the sidebar
-       width, with a rounded highlight on the selected item and a hover
-       state on the rest. Built on top of st.radio -- no widget swap, so
-       session state, callbacks, and the section_renderers lookup below
-       are all untouched. */
-    section[data-testid="stSidebar"] div[data-testid="stRadio"] > label {
-        display: none; /* hide the "Navigate" radio title */
-    }
-    section[data-testid="stSidebar"] div[role="radiogroup"] {
-        display: flex;
-        flex-direction: column;
-        gap: 0.6rem;
-        width: 100%;
-        /* Each option sits in its own wrapper div; stretch those to the full
-           width so every nav button shares the sidebar's center line. */
-        align-items: stretch !important;
-    }
-    section[data-testid="stSidebar"] div[role="radiogroup"] > div {
-        width: 100%;
-    }
-    section[data-testid="stSidebar"] div[role="radiogroup"] label {
-        width: 100%;
-        margin: 0 !important;
-        padding: 1.1rem 0.5rem !important;
-        border-radius: 14px !important;
-        cursor: pointer;
-        display: flex !important;
-        justify-content: center;
-        align-items: center;
-        transition: background-color 0.15s ease;
-    }
-    /* Hide the native radio dot entirely (the input itself, and the
-       decorative circle rendered next to the label text) -- the highlight
-       communicates selection instead, matching the reference icon-nav
-       style. Targeted structurally (sibling of the markdown container)
-       rather than by hashed emotion class names, which change across
-       Streamlit builds. */
-    section[data-testid="stSidebar"] div[role="radiogroup"] label input[type="radio"],
-    section[data-testid="stSidebar"] div[role="radiogroup"] label div:has(> div[data-testid="stMarkdownContainer"]) > div:not([data-testid="stMarkdownContainer"]) {
-        display: none !important;
-        width: 0 !important;
-        height: 0 !important;
-    }
-    /* Center each nav item's icon + label. The wrapper between the <label>
-       and the text otherwise shrinks to its content and sits left, which
-       made short entries like "Pets" look off-center. */
-    section[data-testid="stSidebar"] div[role="radiogroup"] label > div,
-    section[data-testid="stSidebar"] div[role="radiogroup"] label [data-testid="stMarkdownContainer"] {
-        flex: 1 1 auto;
-        width: 100%;
-        display: flex;
-        justify-content: center;
-        text-align: center;
-    }
-    section[data-testid="stSidebar"] div[role="radiogroup"] label p {
-        width: 100%;
-        font-size: 1.05rem !important;
-        line-height: 1.3 !important;
-        margin: 0 !important;
-        text-align: center;
-        white-space: pre-line; /* turns the "icon\nlabel" string into two lines */
-    }
-    /* The icon is the first line produced by the pre-line break above;
-       enlarging just that line makes the icons dominate each button
-       without also blowing up the label text below them. */
-    section[data-testid="stSidebar"] div[role="radiogroup"] label p::first-line {
-        font-size: 2.1rem !important;
-        line-height: 1.7 !important;
-    }
-    section[data-testid="stSidebar"] div[role="radiogroup"] label:hover {
-        background-color: rgba(151, 71, 255, 0.12);
-    }
-    section[data-testid="stSidebar"] div[role="radiogroup"] label:has(input:checked) {
-        background-color: #7c3aed;
-    }
-    section[data-testid="stSidebar"] div[role="radiogroup"] label:has(input:checked) p {
-        color: #ffffff !important;
-        font-weight: 600;
-    }
-    </style>
-    """,
-    unsafe_allow_html=True,
-)
 
 DATA_FILE = "data.json"
 
@@ -198,19 +46,6 @@ def _get_ai_client() -> AIClient:
     return create_ai_client()
 
 
-if "ai_client" not in st.session_state:
-    try:
-        st.session_state.ai_client = _get_ai_client()
-        st.session_state.ai_status = "ready"
-        st.session_state.ai_config_warning = getattr(
-            st.session_state.ai_client,
-            "configuration_warning",
-            None,
-        )
-    except AIConfigError as exc:
-        st.session_state.ai_client = None
-        st.session_state.ai_status = str(exc)
-        st.session_state.ai_config_warning = None
 
 
 def initialize_sentinel_state(state=None) -> None:
@@ -1081,24 +916,70 @@ def render_sentinel_state_summary(owner: Owner) -> None:
         st.rerun()
 
 
-initialize_sentinel_state()
+def time_picker(
+    label: str, default: datetime.time | None, key_prefix: str
+) -> datetime.time | None:
+    """Render an Hour / Minute / AM-PM selectbox trio and return the combined time.
 
-
-def time_picker(label: str, default: datetime.time, key_prefix: str) -> datetime.time:
-    """Render an Hour / Minute / AM-PM selectbox trio and return the combined time."""
+    With ``default=None`` the three boxes start empty, so the user has to pick
+    a time themselves; the result is ``None`` until all three are chosen.
+    """
     st.caption(label)
     c1, c2, c3 = st.columns(3)
-    default_hour12 = default.hour % 12 or 12
+    empty = default is None
     with c1:
-        hour = st.selectbox("Hour", list(range(1, 13)), index=default_hour12 - 1, key=f"{key_prefix}_hour")
+        hour = st.selectbox(
+            "Hour",
+            list(range(1, 13)),
+            index=None if empty else (default.hour % 12 or 12) - 1,
+            placeholder="Hour",
+            key=f"{key_prefix}_hour",
+        )
     with c2:
         minute = st.selectbox(
-            "Minute", [f"{m:02d}" for m in range(60)], index=default.minute, key=f"{key_prefix}_minute"
+            "Minute",
+            [f"{m:02d}" for m in range(60)],
+            index=None if empty else default.minute,
+            placeholder="Min",
+            key=f"{key_prefix}_minute",
         )
     with c3:
-        ampm = st.selectbox("AM/PM", ["AM", "PM"], index=0 if default.hour < 12 else 1, key=f"{key_prefix}_ampm")
+        ampm = st.selectbox(
+            "AM/PM",
+            ["AM", "PM"],
+            index=None if empty else (0 if default.hour < 12 else 1),
+            placeholder="AM/PM",
+            key=f"{key_prefix}_ampm",
+        )
+    if hour is None or minute is None or ampm is None:
+        return None
     hour24 = (hour % 12) + (12 if ampm == "PM" else 0)
     return datetime.time(hour24, int(minute))
+
+
+_PAST_MIDNIGHT_MESSAGE = (
+    "The task must finish by midnight. Shorten the duration or choose an "
+    "earlier time; tasks can't run into the next day."
+)
+
+
+def _ends_same_day(start: datetime.time, duration_minutes: int) -> bool:
+    """True when a task starting at ``start`` finishes by midnight."""
+    return start.hour * 60 + start.minute + duration_minutes <= 24 * 60
+
+
+def _pet_name_taken(owner: Owner, name: str, exclude: Pet | None = None) -> bool:
+    """Case-insensitive check for another pet with this name.
+
+    Pet names must be unique: the task filter and the schedule both identify
+    pets by name, so two "Mochi"s would be indistinguishable.
+    """
+    wanted = name.strip().casefold()
+    return any(
+        pet.name.strip().casefold() == wanted
+        for pet in owner.pets
+        if exclude is None or pet.petId != exclude.petId
+    )
 
 
 def priority_badge(priority: Priority) -> str:
@@ -1292,6 +1173,9 @@ def render_task_card(t: Task, owner: "Owner", key_prefix: str) -> None:
                 if not normalized_type:
                     st.error("Task type must not be empty.")
                     return
+                if not _ends_same_day(edit_pref_time, int(edit_duration)):
+                    st.error(_PAST_MIDNIGHT_MESSAGE)
+                    return
 
                 try:
                     updated_task = Task(
@@ -1334,30 +1218,6 @@ def _load_owner_cached(filepath: str, mtime: float) -> Owner | None:
     return Owner.load_from_json(filepath)
 
 
-if "owner" not in st.session_state:
-    try:
-        data_mtime = os.path.getmtime(DATA_FILE)
-    except OSError:
-        data_mtime = 0.0
-    try:
-        loaded_owner = _load_owner_cached(DATA_FILE, data_mtime)
-    except CorruptDataError:
-        try:
-            backup_path = backup_corrupt_file(DATA_FILE)
-            os.remove(DATA_FILE)
-        except OSError:
-            st.error(
-                f"{DATA_FILE} is unreadable and could not be backed up. "
-                "Fix or move the file manually, then reload."
-            )
-            st.stop()
-        loaded_owner = None
-        st.error(
-            f"{DATA_FILE} was unreadable and has been moved to {backup_path.name}. "
-            "Starting with an empty profile; your original data is preserved in that backup."
-        )
-    if isinstance(loaded_owner, Owner):
-        st.session_state.owner = loaded_owner
 
 
 NAV_SECTIONS = (
@@ -1442,12 +1302,22 @@ def render_owner_section() -> None:
     st.caption("Set the owner's name and the daily pet-care availability window.")
 
     current = _active_owner()
-    default_name = current.name if current is not None else "Jordan"
-    default_start = current.startTime if current is not None else datetime.time(7, 0)
-    default_end = current.endTime if current is not None else datetime.time(19, 0)
+    # A new owner starts with a blank form: no preset name or hours. An
+    # existing owner sees their own saved values so editing stays quick.
+    default_name = current.name if current is not None else ""
+    default_start = current.startTime if current is not None else None
+    default_end = current.endTime if current is not None else None
 
     with st.form("owner_setup_form"):
-        owner_name = st.text_input("Owner name", value=default_name, max_chars=100)
+        owner_name = st.text_input(
+            "Owner name",
+            value=default_name,
+            max_chars=100,
+            placeholder="Enter your name",
+            # A stable key keeps what the user typed. Without it, the default
+            # changing after a save reset the box, silently dropping the next edit.
+            key="owner_name_input",
+        )
         col1, col2 = st.columns(2)
         with col1:
             start_time = time_picker("Available from", default_start, "owner_start")
@@ -1462,6 +1332,11 @@ def render_owner_section() -> None:
         normalized_name = owner_name.strip() if isinstance(owner_name, str) else ""
         if not normalized_name:
             st.error("Owner name must not be empty.")
+        elif start_time is None or end_time is None:
+            st.error(
+                "Choose the hour, minute and AM/PM for both the start and the "
+                "end of your availability."
+            )
         elif end_time <= start_time:
             st.error(
                 "Availability must end later than it starts. Overnight windows are "
@@ -1568,6 +1443,8 @@ def render_pet_section() -> None:
         )
         if not normalized_name:
             st.error("Pet name must not be empty.")
+        elif _pet_name_taken(owner, normalized_name):
+            st.error(f"You already have a pet named '{normalized_name}'. Use a different name.")
         elif not normalized_food:
             st.error("Food type must not be empty. Use 'unknown' when necessary.")
         elif not normalized_medication:
@@ -1667,6 +1544,11 @@ def render_pet_section() -> None:
                 normalized_medication = edit_medication.strip()
                 if not normalized_name:
                     st.error("Pet name must not be empty.")
+                elif _pet_name_taken(owner, normalized_name, exclude=pet):
+                    st.error(
+                        f"You already have a pet named '{normalized_name}'. "
+                        "Use a different name."
+                    )
                 elif not normalized_food:
                     st.error("Food type must not be empty.")
                 elif not normalized_medication:
@@ -1712,7 +1594,8 @@ def render_pet_section() -> None:
                 removed_name = pet.name
                 pet_index = owner.pets.index(pet)
                 removed_tasks = [
-                    task for task in owner.scheduler.tasks if task.pet is pet
+                    task for task in owner.scheduler.tasks
+                    if task.pet.petId == pet.petId
                 ]
                 task_positions = {
                     task.taskId: owner.scheduler.tasks.index(task)
@@ -1731,12 +1614,13 @@ def render_pet_section() -> None:
 
                 owner.removePet(pet)
                 owner.scheduler.dailyPlan = [
-                    task for task in owner.scheduler.dailyPlan if task.pet is not pet
+                    task for task in owner.scheduler.dailyPlan
+                    if task.pet.petId != pet.petId
                 ]
                 owner.scheduler.unscheduledTasks = [
                     task
                     for task in owner.scheduler.unscheduledTasks
-                    if task.pet is not pet
+                    if task.pet.petId != pet.petId
                 ]
                 _invalidate_generated_schedule(owner)
                 clear_pending_sentinel_review()
@@ -1818,11 +1702,15 @@ def render_task_section() -> None:
                     "task types such as medication are always saved as fixed."
                 ),
             )
-            selected_pet = st.selectbox(
+            # Options are pet IDs, not Pet objects: Streamlit returns a copy of
+            # object values, and a copied Pet detaches the task from its pet.
+            pets_by_id = {pet.petId: pet for pet in owner.pets}
+            selected_pet_id = st.selectbox(
                 "Pet",
-                options=owner.pets,
-                format_func=lambda pet: pet.name,
+                options=list(pets_by_id),
+                format_func=lambda pet_id: pets_by_id[pet_id].name,
             )
+            selected_pet = pets_by_id[selected_pet_id]
             preferred_time = time_picker(
                 "Preferred time", datetime.time(8, 0), "add_task_time"
             )
@@ -1838,6 +1726,8 @@ def render_task_section() -> None:
             st.error("Task title must not be empty.")
         elif not normalized_type:
             st.error("Task type must not be empty.")
+        elif not _ends_same_day(preferred_time, int(duration)):
+            st.error(_PAST_MIDNIGHT_MESSAGE)
         else:
             try:
                 new_task = Task(
@@ -2078,28 +1968,6 @@ def render_ai_review_section() -> None:
     render_final_schedule_confirmation(owner)
 
 
-with st.sidebar:
-    st.header("Pet Care", text_alignment="center")
-    active_section = st.radio(
-        "Navigate",
-        NAV_SECTIONS,
-        key="pawpal_active_section",
-        format_func=_nav_option_label,
-        label_visibility="collapsed",
-        # Full sidebar width, so every nav button shares one center line
-        # instead of each sizing (and centering) to its own label.
-        width="stretch",
-    )
-    st.divider()
-    sidebar_owner = _active_owner()
-    if sidebar_owner is None:
-        st.caption("No owner profile saved")
-    else:
-        st.markdown(f"**Owner:** {sidebar_owner.name}")
-        st.caption(
-            f"{len(sidebar_owner.pets)} pet(s) · "
-            f"{len(sidebar_owner.scheduler.tasks)} task(s)"
-        )
 
 
 section_renderers = {
@@ -2109,5 +1977,251 @@ section_renderers = {
     "Generate Schedule": render_schedule_section,
     "AI Review": render_ai_review_section,
 }
-_render_flash()
-section_renderers.get(active_section, render_owner_section)()
+
+
+def _render_page_chrome() -> None:
+    """Page config, title and the app's cosmetic CSS (must be the first st call)."""
+    # "locked": the sidebar stays open on desktop with no collapse control, so it
+    # can never be closed and lost. (It still collapses on narrow mobile screens.)
+    st.set_page_config(
+        page_title="PawPal+",
+        page_icon="🐾",
+        layout="wide",
+        initial_sidebar_state="locked",
+    )
+    st.title("🐾 PawPal+")
+
+    # ── Cosmetic-only styling ────────────────────────────────────────────────────
+    # Scoped to (1) the two primary action buttons (Generate Schedule / Generate AI
+    # Review are the only `type="primary"` buttons in the app) and (2) sidebar text
+    # sizing. Purely visual: no widget keys, layout widths, or logic are touched.
+    st.markdown(
+        """
+        <style>
+        /* Hide Streamlit's built-in chrome: the colored top decoration bar,
+           the hamburger/menu toolbar, and the running-status widget. */
+        div[data-testid="stDecoration"],
+        div[data-testid="stToolbar"],
+        div[data-testid="stStatusWidget"],
+        #MainMenu {
+            display: none !important;
+        }
+
+        /* Generate Schedule / Generate AI Review: make the primary CTA green */
+        button[kind="primary"] {
+            background-color: #2e7d32 !important;
+            border-color: #2e7d32 !important;
+            color: #ffffff !important;
+        }
+        button[kind="primary"]:hover {
+            background-color: #1b5e20 !important;
+            border-color: #1b5e20 !important;
+            color: #ffffff !important;
+        }
+        button[kind="primary"]:active,
+        button[kind="primary"]:focus {
+            background-color: #1b5e20 !important;
+            border-color: #1b5e20 !important;
+            color: #ffffff !important;
+        }
+
+        /* Sidebar: fixed width. Streamlit always attaches a drag handle to the
+           sidebar edge; hide it and disable its hit area so the width can't be
+           changed. */
+        section[data-testid="stSidebar"] [data-testid="stSidebarResizeHandle"],
+        section[data-testid="stSidebar"] div:has(> [data-testid="stSidebarResizeHandle"]) {
+            display: none !important;
+            pointer-events: none !important;
+        }
+
+        /* Sidebar: larger text that better fills the existing (fixed) sidebar
+           width, without changing the sidebar's own size. */
+        section[data-testid="stSidebar"] h1 {
+            font-size: 2rem !important;
+        }
+        section[data-testid="stSidebar"] p,
+        section[data-testid="stSidebar"] label,
+        section[data-testid="stSidebar"] span,
+        section[data-testid="stSidebar"] .stMarkdown,
+        section[data-testid="stSidebar"] .stCaption {
+            font-size: 1.15rem !important;
+            line-height: 1.5 !important;
+        }
+
+        /* Sidebar navigation: icon-over-label buttons that fill the sidebar
+           width, with a rounded highlight on the selected item and a hover
+           state on the rest. Built on top of st.radio -- no widget swap, so
+           session state, callbacks, and the section_renderers lookup below
+           are all untouched. */
+        section[data-testid="stSidebar"] div[data-testid="stRadio"] > label {
+            display: none; /* hide the "Navigate" radio title */
+        }
+        section[data-testid="stSidebar"] div[role="radiogroup"] {
+            display: flex;
+            flex-direction: column;
+            gap: 0.6rem;
+            width: 100%;
+            /* Each option sits in its own wrapper div; stretch those to the full
+               width so every nav button shares the sidebar's center line. */
+            align-items: stretch !important;
+        }
+        section[data-testid="stSidebar"] div[role="radiogroup"] > div {
+            width: 100%;
+        }
+        section[data-testid="stSidebar"] div[role="radiogroup"] label {
+            width: 100%;
+            margin: 0 !important;
+            padding: 1.1rem 0.5rem !important;
+            border-radius: 14px !important;
+            cursor: pointer;
+            display: flex !important;
+            justify-content: center;
+            align-items: center;
+            transition: background-color 0.15s ease;
+        }
+        /* Hide the native radio dot entirely (the input itself, and the
+           decorative circle rendered next to the label text) -- the highlight
+           communicates selection instead, matching the reference icon-nav
+           style. Targeted structurally (sibling of the markdown container)
+           rather than by hashed emotion class names, which change across
+           Streamlit builds. */
+        section[data-testid="stSidebar"] div[role="radiogroup"] label input[type="radio"],
+        section[data-testid="stSidebar"] div[role="radiogroup"] label div:has(> div[data-testid="stMarkdownContainer"]) > div:not([data-testid="stMarkdownContainer"]) {
+            display: none !important;
+            width: 0 !important;
+            height: 0 !important;
+        }
+        /* Center each nav item's icon + label. The wrapper between the <label>
+           and the text otherwise shrinks to its content and sits left, which
+           made short entries like "Pets" look off-center. */
+        section[data-testid="stSidebar"] div[role="radiogroup"] label > div,
+        section[data-testid="stSidebar"] div[role="radiogroup"] label [data-testid="stMarkdownContainer"] {
+            flex: 1 1 auto;
+            width: 100%;
+            display: flex;
+            justify-content: center;
+            text-align: center;
+        }
+        section[data-testid="stSidebar"] div[role="radiogroup"] label p {
+            width: 100%;
+            font-size: 1.05rem !important;
+            line-height: 1.3 !important;
+            margin: 0 !important;
+            text-align: center;
+            white-space: pre-line; /* turns the "icon\nlabel" string into two lines */
+        }
+        /* The icon is the first line produced by the pre-line break above;
+           enlarging just that line makes the icons dominate each button
+           without also blowing up the label text below them. */
+        section[data-testid="stSidebar"] div[role="radiogroup"] label p::first-line {
+            font-size: 2.1rem !important;
+            line-height: 1.7 !important;
+        }
+        section[data-testid="stSidebar"] div[role="radiogroup"] label:hover {
+            background-color: rgba(151, 71, 255, 0.12);
+        }
+        section[data-testid="stSidebar"] div[role="radiogroup"] label:has(input:checked) {
+            background-color: #7c3aed;
+        }
+        section[data-testid="stSidebar"] div[role="radiogroup"] label:has(input:checked) p {
+            color: #ffffff !important;
+            font-weight: 600;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def _init_ai_client_state() -> None:
+    """Create this session's AI client once, or record why it is unavailable."""
+    if "ai_client" not in st.session_state:
+        try:
+            st.session_state.ai_client = _get_ai_client()
+            st.session_state.ai_status = "ready"
+            st.session_state.ai_config_warning = getattr(
+                st.session_state.ai_client,
+                "configuration_warning",
+                None,
+            )
+        except AIConfigError as exc:
+            st.session_state.ai_client = None
+            st.session_state.ai_status = str(exc)
+            st.session_state.ai_config_warning = None
+
+
+def _load_owner_into_session() -> None:
+    """Load the saved owner once per session; back up an unreadable file instead of overwriting it."""
+    if "owner" not in st.session_state:
+        try:
+            data_mtime = os.path.getmtime(DATA_FILE)
+        except OSError:
+            data_mtime = 0.0
+        try:
+            loaded_owner = _load_owner_cached(DATA_FILE, data_mtime)
+        except CorruptDataError:
+            try:
+                backup_path = backup_corrupt_file(DATA_FILE)
+                os.remove(DATA_FILE)
+            except OSError:
+                st.error(
+                    f"{DATA_FILE} is unreadable and could not be backed up. "
+                    "Fix or move the file manually, then reload."
+                )
+                st.stop()
+            loaded_owner = None
+            st.error(
+                f"{DATA_FILE} was unreadable and has been moved to {backup_path.name}. "
+                "Starting with an empty profile; your original data is preserved in that backup."
+            )
+        if isinstance(loaded_owner, Owner):
+            st.session_state.owner = loaded_owner
+
+
+def _render_sidebar() -> str:
+    """Render the navigation sidebar and return the selected section."""
+    with st.sidebar:
+        st.header("Pet Care", text_alignment="center")
+        active_section = st.radio(
+            "Navigate",
+            NAV_SECTIONS,
+            key="pawpal_active_section",
+            format_func=_nav_option_label,
+            label_visibility="collapsed",
+            # Full sidebar width, so every nav button shares one center line
+            # instead of each sizing (and centering) to its own label.
+            width="stretch",
+        )
+        st.divider()
+        sidebar_owner = _active_owner()
+        if sidebar_owner is None:
+            st.caption("No owner profile saved")
+        else:
+            st.markdown(f"**Owner:** {sidebar_owner.name}")
+            st.caption(
+                f"{len(sidebar_owner.pets)} pet(s) · "
+                f"{len(sidebar_owner.scheduler.tasks)} task(s)"
+            )
+    return active_section
+
+
+def main() -> None:
+    """Build the page. Runs only under `streamlit run` (and AppTest).
+
+    Keeping every st.* call inside main() means `import app` (used by the
+    helper unit tests) has no UI side effects. Executing the script on import
+    in bare mode left a form attached to Streamlit's shared root container,
+    which broke every AppTest that ran afterwards in the same process.
+    """
+    _load_env_file()
+    _render_page_chrome()
+    _init_ai_client_state()
+    initialize_sentinel_state()
+    _load_owner_into_session()
+    active_section = _render_sidebar()
+    _render_flash()
+    section_renderers.get(active_section, render_owner_section)()
+
+
+if __name__ == "__main__":
+    main()

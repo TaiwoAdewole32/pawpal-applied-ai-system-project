@@ -584,9 +584,12 @@ class Owner:
 
     def removePet(self, pet: Pet) -> None:
         """Remove a pet from this owner and drop any of its tasks from the scheduler."""
-        if pet in self.pets:
-            self.pets.remove(pet)
-        self.scheduler.tasks = [t for t in self.scheduler.tasks if t.pet is not pet]
+        # Match by petId, not object identity: UI widgets can hand back a copy
+        # of a Pet, and an identity check would then leave orphaned tasks.
+        self.pets = [p for p in self.pets if p.petId != pet.petId]
+        self.scheduler.tasks = [
+            t for t in self.scheduler.tasks if t.pet.petId != pet.petId
+        ]
 
     def updatePreferences(self, prefs: dict[str, str]) -> None:
         """Merge the given preferences into the owner's existing preferences."""
