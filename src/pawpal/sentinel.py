@@ -698,7 +698,7 @@ class PawPalSentinel:
             return AgentRun(
                 status=WorkflowStatus.FAILED,
                 message=(
-                    "Sentinel could not build the deterministic draft "
+                    "Sentinel could not build the draft schedule "
                     f"({type(exc).__name__})."
                 ),
             )
@@ -739,7 +739,7 @@ class PawPalSentinel:
             retrieved_rules = ()
             warnings.append(
                 "Care-rule retrieval was unavailable; the review continued with "
-                f"deterministic evidence only ({type(exc).__name__})."
+                f"schedule evidence only ({type(exc).__name__})."
             )
 
         def finish(status: WorkflowStatus, message: str, **extra: object) -> AgentRun:
@@ -778,7 +778,7 @@ class PawPalSentinel:
         except PlanCriticInputError as exc:
             return finish(
                 WorkflowStatus.FAILED,
-                f"Deterministic critic input was inconsistent: {exc}",
+                f"Critic input was inconsistent: {exc}",
             )
         except PlanCriticError as exc:
             return finish(
@@ -797,8 +797,8 @@ class PawPalSentinel:
                 return finish(
                     WorkflowStatus.INVALID_AI_OUTPUT,
                     (
-                        "The critic reported no change needed, but deterministic "
-                        "conflict or unscheduled-task evidence exists."
+                        "The critic reported no change needed, but the schedule shows "
+                        "conflict or unscheduled-task evidence."
                     ),
                     critic_result=critic_result,
                 )
@@ -819,12 +819,12 @@ class PawPalSentinel:
         if unsupported_issue_indices:
             if len(unsupported_issue_indices) == len(critic_result.issues):
                 warnings.append(
-                    "The critic reported only issues unsupported by deterministic "
+                    "The critic reported only issues unsupported by the schedule "
                     "evidence, so no repair request was sent."
                 )
                 return finish(
                     WorkflowStatus.NO_REPAIR_NEEDED,
-                    "No deterministically supported issue requires repair.",
+                    "No issue supported by the schedule evidence requires repair.",
                     critic_result=critic_result,
                 )
             return finish(
@@ -869,7 +869,7 @@ class PawPalSentinel:
             except RepairAgentInputError as exc:
                 return finish(
                     WorkflowStatus.FAILED,
-                    f"Deterministic repair input was inconsistent: {exc}",
+                    f"Repair input was inconsistent: {exc}",
                     critic_result=critic_result,
                     repair_attempts=tuple(attempts),
                 )
@@ -903,7 +903,7 @@ class PawPalSentinel:
                 return finish(
                     WorkflowStatus.FAILED,
                     (
-                        "Deterministic validation failed unexpectedly "
+                        "Validation failed unexpectedly "
                         f"({type(exc).__name__}). No live task has been changed."
                     ),
                     critic_result=critic_result,

@@ -2,7 +2,7 @@ import datetime
 import os
 import pandas as pd
 import streamlit as st
-from dotenv import load_dotenv
+from dotenv import dotenv_values, find_dotenv
 from pawpal.domain import CorruptDataError, Pet, Priority, Task, Owner, Flexibility, format_time, format_duration
 from pawpal.persistence import backup_corrupt_file
 from pawpal.ai.base import AIClient, AIConfigError
@@ -10,9 +10,29 @@ from pawpal.ai.factory import create_ai_client
 from pawpal.sentinel import PawPalSentinel, WorkflowStatus, ApprovalStatus
 from pawpal.snapshot import build_schedule_snapshot
 
-load_dotenv()
 
-st.set_page_config(page_title="PawPal+", page_icon="🐾", layout="wide")
+def _load_env_file() -> None:
+    """Load .env without letting empty shell variables mask its values.
+
+    python-dotenv never overrides a variable that already exists, even an
+    empty one, so a terminal with ``GEMINI_API_KEY=""`` silently disabled AI
+    review. Real non-empty environment values still win over the file.
+    """
+    for name, value in dotenv_values(find_dotenv(usecwd=True)).items():
+        if value and not os.environ.get(name):
+            os.environ[name] = value
+
+
+_load_env_file()
+
+# "locked": the sidebar stays open on desktop with no collapse control, so it
+# can never be closed and lost. (It still collapses on narrow mobile screens.)
+st.set_page_config(
+    page_title="PawPal+",
+    page_icon="🐾",
+    layout="wide",
+    initial_sidebar_state="locked",
+)
 st.title("🐾 PawPal+")
 
 # ── Cosmetic-only styling ────────────────────────────────────────────────────
@@ -49,6 +69,15 @@ st.markdown(
         color: #ffffff !important;
     }
 
+    /* Sidebar: fixed width. Streamlit always attaches a drag handle to the
+       sidebar edge; hide it and disable its hit area so the width can't be
+       changed. */
+    section[data-testid="stSidebar"] [data-testid="stSidebarResizeHandle"],
+    section[data-testid="stSidebar"] div:has(> [data-testid="stSidebarResizeHandle"]) {
+        display: none !important;
+        pointer-events: none !important;
+    }
+
     /* Sidebar: larger text that better fills the existing (fixed) sidebar
        width, without changing the sidebar's own size. */
     section[data-testid="stSidebar"] h1 {
@@ -76,6 +105,12 @@ st.markdown(
         flex-direction: column;
         gap: 0.6rem;
         width: 100%;
+        /* Each option sits in its own wrapper div; stretch those to the full
+           width so every nav button shares the sidebar's center line. */
+        align-items: stretch !important;
+    }
+    section[data-testid="stSidebar"] div[role="radiogroup"] > div {
+        width: 100%;
     }
     section[data-testid="stSidebar"] div[role="radiogroup"] label {
         width: 100%;
@@ -100,7 +135,19 @@ st.markdown(
         width: 0 !important;
         height: 0 !important;
     }
+    /* Center each nav item's icon + label. The wrapper between the <label>
+       and the text otherwise shrinks to its content and sits left, which
+       made short entries like "Pets" look off-center. */
+    section[data-testid="stSidebar"] div[role="radiogroup"] label > div,
+    section[data-testid="stSidebar"] div[role="radiogroup"] label [data-testid="stMarkdownContainer"] {
+        flex: 1 1 auto;
+        width: 100%;
+        display: flex;
+        justify-content: center;
+        text-align: center;
+    }
     section[data-testid="stSidebar"] div[role="radiogroup"] label p {
+        width: 100%;
         font-size: 1.05rem !important;
         line-height: 1.3 !important;
         margin: 0 !important;
@@ -567,7 +614,7 @@ def render_validated_changes(run: object) -> bool:
             new_time = _format_snapshot_time(getattr(change, "new_time", None))
             reason = _bounded_display_text(
                 getattr(change, "reason", None),
-                "Move validated by the deterministic schedule guardrails.",
+                "Move passed every schedule guardrail.",
                 max_chars=500,
             )
 
@@ -582,7 +629,7 @@ def render_validated_changes(run: object) -> bool:
             return False
 
         st.success(
-            "Only the changes shown above passed every deterministic guardrail. "
+            "Only the changes shown above passed every guardrail. "
             "Nothing has been applied yet."
         )
     return True
@@ -972,7 +1019,7 @@ def render_sentinel_state_summary(owner: Owner) -> None:
 
     if not has_displayable_changes:
         st.error(
-            "No deterministically validated time move is available for approval. "
+            "No validated time move is available for approval. "
             "The original schedule remains unchanged."
         )
         return
@@ -998,7 +1045,7 @@ def render_sentinel_state_summary(owner: Owner) -> None:
             expanded=True,
         ) as approval_status_box:
             st.write("Rebuilding the current schedule fingerprint.")
-            st.write("Running deterministic guardrails again.")
+            st.write("Running the guardrails again.")
             success, approval_message, approval_status = (
                 approve_pending_sentinel_review(owner)
             )
@@ -1929,7 +1976,7 @@ def render_current_schedule(owner: Owner) -> None:
 
 def render_schedule_section() -> None:
     st.header("Generate Schedule")
-    st.caption("Build and view the deterministic PawPal+ daily plan.")
+    st.caption("Build and view the PawPal+ daily plan.")
     if _render_missing_owner_guard():
         return
     owner = _active_owner()
@@ -1947,27 +1994,15 @@ def render_schedule_section() -> None:
 
     if st.button("Generate Schedule", type="primary", width="stretch"):
         clear_pending_sentinel_review()
-        with st.status("Building the daily schedule...", expanded=True) as status_box:
-            st.write("Sorting eligible tasks by priority and preferred time.")
-            st.write("Checking the owner availability window and capacity.")
-            try:
-                owner.scheduler.generatePlan()
-            except Exception as exc:
-                status_box.update(
-                    label="Schedule generation stopped safely.",
-                    state="error",
-                    expanded=True,
-                )
-                st.error(
-                    "The schedule could not be generated safely "
-                    f"({type(exc).__name__})."
-                )
-            else:
-                status_box.update(
-                    label="Daily schedule generated.",
-                    state="complete",
-                    expanded=False,
-                )
+        # Generation is instant, so no progress box: the schedule below is the
+        # feedback. Only a failure gets an on-page message.
+        try:
+            owner.scheduler.generatePlan()
+        except Exception as exc:
+            st.error(
+                "The schedule could not be generated safely "
+                f"({type(exc).__name__})."
+            )
 
     render_current_schedule(owner)
 
@@ -2009,7 +2044,7 @@ def render_ai_generation_control(owner: Owner) -> None:
 
     if st.button("Generate AI Review", type="primary", width="stretch"):
         progress = st.progress(0, text="Preparing the current schedule...")
-        progress.progress(20, text="Creating the deterministic draft...")
+        progress.progress(20, text="Creating the draft schedule...")
         progress.progress(45, text="Reviewing conflicts and task flexibility...")
         run = run_sentinel_review(owner)
         progress.progress(90, text="Checking all proposed changes with guardrails...")
@@ -2029,7 +2064,7 @@ def render_ai_review_section() -> None:
     st.header("AI Review")
     st.caption(
         "Sentinel reviews a fresh draft, displays supported findings, and shows "
-        "only deterministically validated time changes."
+        "only validated time changes."
     )
     _render_sentinel_notice()
     if _render_missing_owner_guard():
@@ -2044,13 +2079,16 @@ def render_ai_review_section() -> None:
 
 
 with st.sidebar:
-    st.header("PawPal+")
+    st.header("Pet Care", text_alignment="center")
     active_section = st.radio(
         "Navigate",
         NAV_SECTIONS,
         key="pawpal_active_section",
         format_func=_nav_option_label,
         label_visibility="collapsed",
+        # Full sidebar width, so every nav button shares one center line
+        # instead of each sizing (and centering) to its own label.
+        width="stretch",
     )
     st.divider()
     sidebar_owner = _active_owner()
@@ -2062,13 +2100,6 @@ with st.sidebar:
             f"{len(sidebar_owner.pets)} pet(s) · "
             f"{len(sidebar_owner.scheduler.tasks)} task(s)"
         )
-    sidebar_client = st.session_state.get("ai_client")
-    if sidebar_client is None:
-        st.caption("AI review: unavailable")
-    else:
-        provider = getattr(sidebar_client, "provider", "ai")
-        model = getattr(sidebar_client, "model_name", "")
-        st.caption(f"AI review: ready · {provider} · {model}".rstrip(" ·"))
 
 
 section_renderers = {
