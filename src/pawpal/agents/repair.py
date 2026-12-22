@@ -8,18 +8,17 @@ trust boundary.
 
 from __future__ import annotations
 
-import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from typing import Any
 
-from ai_client import (
-    AIClient,
-    AIConfigError,
-    AIResponseParseError,
-    parse_model_json_object,
+from pawpal.agents.common import (
+    call_model,
+    normalize_rules,
+    require_ai_client,
 )
-from sentinel_models import (
-    AIResponseValidationError,
+from pawpal.ai.base import AIClient
+from pawpal.ai.schemas import REPAIR_SCHEMA
+from pawpal.snapshot import (
     CriticResult,
     CriticStatus,
     RepairResult,
@@ -28,8 +27,6 @@ from sentinel_models import (
 )
 
 REPAIR_PROMPT_VERSION = "pawpal-repair-v2-few-shot"
-MAX_RULE_CONTENT_CHARS = 1_000
-MAX_RETRIEVED_RULES = 3
 
 REPAIR_AGENT_SYSTEM_PROMPT = """You are PawPal Sentinel's specialized schedule repair agent.
 
@@ -99,63 +96,6 @@ class RepairAgentInputError(RepairAgentError):
     """The caller supplied inconsistent critic, schedule, or rule data."""
 
 
-def _normalize_rules(retrieved_rules: object) -> list[dict[str, object]]:
-    if retrieved_rules is None:
-        return []
-    if not isinstance(retrieved_rules, Sequence) or isinstance(
-        retrieved_rules, (str, bytes)
-    ):
-        raise RepairAgentInputError("retrieved_rules must be a sequence.")
-
-    if len(retrieved_rules) > MAX_RETRIEVED_RULES:
-        raise RepairAgentInputError(
-            f"retrieved_rules may contain at most {MAX_RETRIEVED_RULES} sections."
-        )
-
-    normalized: list[dict[str, object]] = []
-    seen_sections: set[str] = set()
-    for index, rule in enumerate(retrieved_rules):
-        if isinstance(rule, Mapping):
-            section = rule.get("section")
-            content = rule.get("content")
-            score = rule.get("score", 0.0)
-        else:
-            section = getattr(rule, "section", None)
-            content = getattr(rule, "content", None)
-            score = getattr(rule, "score", 0.0)
-
-        if not isinstance(section, str) or not section.strip():
-            raise RepairAgentInputError(
-                f"retrieved_rules[{index}].section must be a non-empty string."
-            )
-        if not isinstance(content, str) or not content.strip():
-            raise RepairAgentInputError(
-                f"retrieved_rules[{index}].content must be a non-empty string."
-            )
-        if (
-            isinstance(score, bool)
-            or not isinstance(score, (int, float))
-            or not math.isfinite(float(score))
-            or float(score) < 0
-        ):
-            raise RepairAgentInputError(
-                f"retrieved_rules[{index}].score must be a finite non-negative number."
-            )
-
-        section = section.strip()
-        if section in seen_sections:
-            continue
-        seen_sections.add(section)
-        normalized.append(
-            {
-                "section": section,
-                "content": content.strip()[:MAX_RULE_CONTENT_CHARS],
-                "score": float(score),
-            }
-        )
-    return normalized
-
-
 def _validate_critic_scope(
     snapshot: ScheduleSnapshot,
     critic_result: CriticResult,
@@ -215,8 +155,7 @@ class RepairAgent:
     """Calls an AIClient and returns a strictly parsed, unapplied RepairResult."""
 
     def __init__(self, ai_client: AIClient):
-        if ai_client is None or not callable(getattr(ai_client, "generate_json", None)):
-            raise TypeError("ai_client must provide generate_json(system_prompt, user_payload).")
+        require_ai_client(ai_client)
         self.ai_client = ai_client
 
     def _request_repair(
@@ -234,7 +173,7 @@ class RepairAgent:
             raise RepairAgentInputError("critic_result must be a CriticResult.")
 
         issue_task_ids = _validate_critic_scope(snapshot, critic_result)
-        normalized_rules = _normalize_rules(retrieved_rules)
+        normalized_rules = normalize_rules(retrieved_rules, RepairAgentInputError)
 
         # Avoid an unnecessary model call when the critic explicitly found no
         # supported issue. The Phase 5 orchestrator should normally skip the
@@ -262,25 +201,19 @@ class RepairAgent:
             else REPAIR_AGENT_SYSTEM_PROMPT
         )
 
-        try:
-            raw_response = self.ai_client.generate_json(system_prompt, user_payload)
-        except AIConfigError:
-            raise
-        except AIResponseParseError as exc:
-            raise RepairAgentError(f"Invalid repair output: {exc}") from None
-        except Exception as exc:
-            raise RepairAgentError(
-                f"Repair agent request failed ({type(exc).__name__})."
-            ) from None
-
-        try:
-            parsed_response = parse_model_json_object(raw_response)
-            result = RepairResult.from_dict(
-                parsed_response,
+        result = call_model(
+            self.ai_client,
+            system_prompt,
+            user_payload,
+            parse=lambda data: RepairResult.from_dict(
+                data,
                 max_changes=len(snapshot.tasks),
-            )
-        except (AIResponseParseError, AIResponseValidationError) as exc:
-            raise RepairAgentError(f"Invalid repair output: {exc}") from None
+            ),
+            error_cls=RepairAgentError,
+            agent_name="Repair agent",
+            output_name="repair",
+            json_schema=REPAIR_SCHEMA,
+        )
 
         # Enforce the agent's issue scope deterministically. The separate
         # ScheduleValidator remains responsible for action allowlists, protected

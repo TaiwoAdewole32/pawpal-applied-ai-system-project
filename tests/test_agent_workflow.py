@@ -6,22 +6,22 @@ from datetime import date, datetime, time, timedelta, timezone
 
 import pytest
 
-from agent_logger import (
+from pawpal.run_log import (
     AgentLogError,
     AgentLogger,
     MAX_LOG_RECORD_BYTES,
     build_agent_run_record,
     build_owner_decision_record,
 )
-from ai_client import AIConfigError
-from pawpal_system import Owner, Pet, Priority, Task
-from repair_agent import (
+from pawpal.ai.base import AIConfigError
+from pawpal.domain import Owner, Pet, Priority, Task
+from pawpal.agents.repair import (
     MAX_VALIDATOR_ERROR_CHARS,
     MAX_VALIDATOR_ERRORS,
     RepairAgent,
     RepairAgentInputError,
 )
-from sentinel_models import (
+from pawpal.snapshot import (
     CriticIssue,
     CriticResult,
     CriticStatus,
@@ -31,29 +31,17 @@ from sentinel_models import (
     RepairResult,
     build_schedule_snapshot,
 )
-from retriever import RetrievedRule
-from sentinel_service import (
+from pawpal.retrieval import RetrievedRule
+from pawpal.sentinel import (
     AgentRun,
     ApprovalStatus,
     PawPalSentinel,
     RejectionStatus,
     WorkflowStatus,
 )
-
-
-class QueueAIClient:
-    def __init__(self, responses):
-        self.responses = list(responses)
-        self.calls = []
-
-    def generate_json(self, system_prompt, user_payload):
-        self.calls.append((system_prompt, user_payload))
-        if not self.responses:
-            raise AssertionError("Unexpected extra AI call")
-        response = self.responses.pop(0)
-        if isinstance(response, Exception):
-            raise response
-        return response
+from support.builders import owner_with_overlap
+from support.fakes import QueueAIClient
+from support.responses import critic_needs, repair_move
 
 
 class BrokenLogger:
@@ -1002,8 +990,7 @@ def test_save_failure_rolls_back_all_live_task_times(tmp_path, monkeypatch):
     target = tmp_path / "unchanged.json"
     target.write_text('{"original":true}', encoding="utf-8")
 
-    import schedule_validator
-
+    from pawpal import validator as schedule_validator
     def fail_replace(source, destination):
         raise OSError("simulated atomic replace failure")
 
@@ -1338,8 +1325,7 @@ def test_two_move_save_failure_rolls_back_every_task(tmp_path, monkeypatch):
     )
     run = service.review_plan(owner)
 
-    import schedule_validator
-
+    from pawpal import validator as schedule_validator
     monkeypatch.setattr(
         schedule_validator.os,
         "replace",
@@ -1436,3 +1422,21 @@ def test_nonserializable_owner_data_rolls_back_and_logs_save_failure(tmp_path):
     records = read_jsonl(tmp_path / "decisions.jsonl")
     assert records[-1]["record_type"] == "owner_decision"
     assert records[-1]["final_status"] == "save_failed"
+
+
+def test_retrieval_failure_degrades_to_deterministic_evidence_only():
+    """A broken rule retriever must not stop the review: it continues without
+    care rules and says so in a warning."""
+    owner, _, _ = owner_with_overlap()
+    client = QueueAIClient(critic_needs(("med-1", "walk-1")), repair_move("09:00"))
+
+    def broken_retriever(query, path, top_k):
+        raise OSError("missing")
+
+    run = PawPalSentinel(
+        client, rule_retriever=broken_retriever, enable_logging=False
+    ).review_plan(owner)
+
+    assert run.status is WorkflowStatus.AWAITING_OWNER_APPROVAL
+    assert run.retrieved_rules == ()
+    assert any("retrieval was unavailable" in warning for warning in run.warnings)

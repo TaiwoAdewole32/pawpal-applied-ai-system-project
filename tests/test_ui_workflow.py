@@ -6,9 +6,10 @@ from pathlib import Path
 
 import pytest
 
-from pawpal_system import Flexibility, Owner, Pet, Priority, Task
-from sentinel_models import build_schedule_snapshot, task_snapshot_to_dict
-from sentinel_service import ApprovalStatus, PawPalSentinel, WorkflowStatus
+from pawpal.domain import Flexibility, Owner, Pet, Priority, Task
+from pawpal.snapshot import build_schedule_snapshot, task_snapshot_to_dict
+from pawpal.sentinel import ApprovalStatus, PawPalSentinel, WorkflowStatus
+from support.fakes import QueueAIClient
 
 
 @dataclass(frozen=True)
@@ -85,23 +86,6 @@ PROFILE_CASES = (
         expected_flexibility=Flexibility.FIXED,
     ),
 )
-
-
-class SequenceAIClient:
-    """Small deterministic client used by Phase 6.9 service tests."""
-
-    def __init__(self, *responses: object):
-        self.responses = list(responses)
-        self.calls: list[tuple[str, dict]] = []
-
-    def generate_json(self, system_prompt: str, user_payload: dict) -> object:
-        self.calls.append((system_prompt, user_payload))
-        if not self.responses:
-            raise AssertionError("The workflow made an unexpected extra AI call.")
-        response = self.responses.pop(0)
-        if isinstance(response, BaseException):
-            raise response
-        return response
 
 
 def _minutes_after(value: time, minutes: int) -> time:
@@ -239,7 +223,7 @@ def _invalid_medication_move(protected: Task, new_time: str) -> dict:
     }
 
 
-def _sentinel(client: SequenceAIClient) -> PawPalSentinel:
+def _sentinel(client: QueueAIClient) -> PawPalSentinel:
     return PawPalSentinel(
         client,
         rule_retriever=lambda _query, _path, _top_k: [],
@@ -312,7 +296,7 @@ def test_ai_review_does_not_mutate_diverse_profiles_before_approval(
         pet.medication,
     )
 
-    client = SequenceAIClient(
+    client = QueueAIClient(
         _critic_response(protected, movable),
         _valid_repair_response(movable, proposed_time),
     )
@@ -337,7 +321,7 @@ def test_reject_preserves_original_times_for_diverse_profiles(profile: ProfileCa
     owner, _pet, protected, movable, proposed_time = _build_conflict_owner(profile)
     original_times = {task.taskId: task.preferredTime for task in owner.scheduler.tasks}
     sentinel = _sentinel(
-        SequenceAIClient(
+        QueueAIClient(
             _critic_response(protected, movable),
             _valid_repair_response(movable, proposed_time),
         )
@@ -364,7 +348,7 @@ def test_approved_change_persists_after_reload_and_preserves_profile(tmp_path: P
     data_file = tmp_path / "approved.json"
 
     sentinel = _sentinel(
-        SequenceAIClient(
+        QueueAIClient(
             _critic_response(protected, movable),
             _valid_repair_response(movable, proposed_time),
         )
@@ -396,7 +380,7 @@ def test_invalid_proposal_cannot_be_approved_and_never_gets_third_attempt(tmp_pa
     profile = PROFILE_CASES[0]
     owner, _pet, protected, movable, proposed_time = _build_conflict_owner(profile)
     original_times = {task.taskId: task.preferredTime for task in owner.scheduler.tasks}
-    client = SequenceAIClient(
+    client = QueueAIClient(
         _critic_response(protected, movable),
         _invalid_medication_move(protected, proposed_time),
         _invalid_medication_move(protected, _minutes_after(profile.start, 240).strftime("%H:%M")),
@@ -420,7 +404,7 @@ def test_schedule_edit_after_review_is_rejected_as_stale(tmp_path: Path) -> None
     owner, _pet, protected, movable, proposed_time = _build_conflict_owner(profile)
     original_times = {task.taskId: task.preferredTime for task in owner.scheduler.tasks}
     sentinel = _sentinel(
-        SequenceAIClient(
+        QueueAIClient(
             _critic_response(protected, movable),
             _valid_repair_response(movable, proposed_time),
         )
@@ -446,7 +430,7 @@ def test_refresh_or_reload_does_not_auto_apply_pending_proposal(tmp_path: Path) 
     original_times = {task.taskId: task.preferredTime for task in owner.scheduler.tasks}
 
     run = _sentinel(
-        SequenceAIClient(
+        QueueAIClient(
             _critic_response(protected, movable),
             _valid_repair_response(movable, proposed_time),
         )

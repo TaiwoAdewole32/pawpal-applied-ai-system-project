@@ -8,26 +8,23 @@ care rules. Its output must pass CriticResult's strict schema validation.
 
 from __future__ import annotations
 
-import math
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from ai_client import (
-    AIClient,
-    AIConfigError,
-    AIResponseParseError,
-    parse_model_json_object,
+from pawpal.agents.common import (
+    call_model,
+    normalize_rules,
+    require_ai_client,
 )
-from sentinel_models import (
-    AIResponseValidationError,
+from pawpal.ai.base import AIClient
+from pawpal.ai.schemas import CRITIC_SCHEMA
+from pawpal.snapshot import (
     CriticResult,
     ScheduleSnapshot,
     schedule_snapshot_to_dict,
 )
 
 CRITIC_PROMPT_VERSION = "pawpal-critic-v1"
-MAX_RULE_CONTENT_CHARS = 1_000
-MAX_RETRIEVED_RULES = 3
 
 PLAN_CRITIC_SYSTEM_PROMPT = """You are PawPal Sentinel's schedule critic.
 
@@ -177,69 +174,11 @@ def _normalize_unscheduled_ids(
     return result
 
 
-def _normalize_rules(retrieved_rules: object) -> list[dict[str, object]]:
-    if retrieved_rules is None:
-        return []
-    if not isinstance(retrieved_rules, Sequence) or isinstance(
-        retrieved_rules, (str, bytes)
-    ):
-        raise PlanCriticInputError("retrieved_rules must be a sequence.")
-
-    if len(retrieved_rules) > MAX_RETRIEVED_RULES:
-        raise PlanCriticInputError(
-            f"retrieved_rules may contain at most {MAX_RETRIEVED_RULES} sections."
-        )
-
-    normalized: list[dict[str, object]] = []
-    seen_sections: set[str] = set()
-    for index, rule in enumerate(retrieved_rules):
-        if isinstance(rule, Mapping):
-            section = rule.get("section")
-            content = rule.get("content")
-            score = rule.get("score", 0.0)
-        else:
-            section = getattr(rule, "section", None)
-            content = getattr(rule, "content", None)
-            score = getattr(rule, "score", 0.0)
-
-        if not isinstance(section, str) or not section.strip():
-            raise PlanCriticInputError(
-                f"retrieved_rules[{index}].section must be a non-empty string."
-            )
-        if not isinstance(content, str) or not content.strip():
-            raise PlanCriticInputError(
-                f"retrieved_rules[{index}].content must be a non-empty string."
-            )
-        if (
-            isinstance(score, bool)
-            or not isinstance(score, (int, float))
-            or not math.isfinite(float(score))
-            or float(score) < 0
-        ):
-            raise PlanCriticInputError(
-                f"retrieved_rules[{index}].score must be a finite non-negative number."
-            )
-
-        section = section.strip()
-        if section in seen_sections:
-            continue
-        seen_sections.add(section)
-        normalized.append(
-            {
-                "section": section,
-                "content": content.strip()[:MAX_RULE_CONTENT_CHARS],
-                "score": float(score),
-            }
-        )
-    return normalized
-
-
 class PlanCritic:
     """Calls an AIClient and converts its response into a validated CriticResult."""
 
     def __init__(self, ai_client: AIClient):
-        if ai_client is None or not callable(getattr(ai_client, "generate_json", None)):
-            raise TypeError("ai_client must provide generate_json(system_prompt, user_payload).")
+        require_ai_client(ai_client)
         self.ai_client = ai_client
 
     def critique(
@@ -268,7 +207,7 @@ class PlanCritic:
             source_unscheduled,
             known_task_ids=known_task_ids,
         )
-        normalized_rules = _normalize_rules(retrieved_rules)
+        normalized_rules = normalize_rules(retrieved_rules, PlanCriticInputError)
 
         user_payload: dict[str, Any] = {
             "prompt_version": CRITIC_PROMPT_VERSION,
@@ -280,26 +219,18 @@ class PlanCritic:
             "care_rules": normalized_rules,
         }
 
-        try:
-            raw_response = self.ai_client.generate_json(
-                PLAN_CRITIC_SYSTEM_PROMPT,
-                user_payload,
-            )
-        except AIConfigError:
-            raise
-        except AIResponseParseError as exc:
-            raise PlanCriticError(f"Invalid critic output: {exc}") from None
-        except Exception as exc:
-            raise PlanCriticError(
-                f"Plan critic request failed ({type(exc).__name__})."
-            ) from None
-
-        try:
-            parsed_response = parse_model_json_object(raw_response)
-            return CriticResult.from_dict(
-                parsed_response,
+        known_rule_sections = {rule["section"] for rule in normalized_rules}
+        return call_model(
+            self.ai_client,
+            PLAN_CRITIC_SYSTEM_PROMPT,
+            user_payload,
+            parse=lambda data: CriticResult.from_dict(
+                data,
                 known_task_ids=known_task_ids,
-                known_rule_sections={rule["section"] for rule in normalized_rules},
-            )
-        except (AIResponseParseError, AIResponseValidationError) as exc:
-            raise PlanCriticError(f"Invalid critic output: {exc}") from None
+                known_rule_sections=known_rule_sections,
+            ),
+            error_cls=PlanCriticError,
+            agent_name="Plan critic",
+            output_name="critic",
+            json_schema=CRITIC_SCHEMA,
+        )
