@@ -6,3 +6,9 @@ __pycache__/
 data.json
 .env
 logs/runtime_*.jsonl
+data.json.corrupt-*
+.coverage
+htmlcov/
+dist/
+reports/ci_*.json
+reports/live_run.json

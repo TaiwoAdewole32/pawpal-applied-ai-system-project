@@ -1,0 +1,28 @@
+# Secrets and local state never go into the image.
+.env
+.env.*
+!.env.example
+data.json
+data.json.corrupt-*
+logs/
+
+# Environments, caches, tooling
+.venv/
+.venv_new/
+**/__pycache__/
+.pytest_cache/
+.coverage
+htmlcov/
+.git/
+.github/
+.vscode/
+.claude/
+
+# Not needed at runtime
+tests/
+reports/
+diagrams/
+docs/
+*.md
+!README.md
+*.VSIXPackage
