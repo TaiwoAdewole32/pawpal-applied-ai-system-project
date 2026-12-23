@@ -1,0 +1,7 @@
+# Committed Streamlit settings (no secrets here; those go in secrets.toml).
+# App settings such as the AI review limits do NOT belong here: Streamlit
+# only reads its own options from this file. Put them in secrets.toml.
+
+[browser]
+# Don't send Streamlit's anonymous usage statistics from this app.
+gatherUsageStats = false

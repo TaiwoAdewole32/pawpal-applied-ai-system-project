@@ -26,14 +26,20 @@ class Flexibility(str, Enum):
     FLEXIBLE = "flexible"
 
 
-FIXED_TASK_TYPES = {
-    "medication",
+# Appointments are booked with someone else, so they can never move.
+ALWAYS_FIXED_TASK_TYPES = {
     "vet",
     "veterinarian",
     "vet appointment",
     "veterinarian appointment",
     "appointment",
 }
+# Medication is fixed by default. The owner may relax a dose to "preferred",
+# which lets Sentinel move it, but never by more than this many minutes.
+MEDICATION_TASK_TYPES = {"medication", "medicine"}
+MEDICATION_MAX_SHIFT_MINUTES = 60
+# Every protected type: these default to fixed.
+FIXED_TASK_TYPES = ALWAYS_FIXED_TASK_TYPES | MEDICATION_TASK_TYPES
 PREFERRED_TASK_TYPES = {"feed", "feeding", "meal"}
 
 
@@ -62,8 +68,13 @@ def resolve_flexibility(task_type: str, requested: "str | Flexibility | None") -
             f"flexibility must be a string or Flexibility, got {type(requested).__name__}."
         )
 
-    # Protected task types can never be weakened below fixed, regardless of what was requested.
-    if normalized_type in FIXED_TASK_TYPES:
+    # Appointments can never be weakened below fixed, whatever was requested.
+    if normalized_type in ALWAYS_FIXED_TASK_TYPES:
+        return Flexibility.FIXED
+    # Medication stays fixed unless the owner deliberately picks "preferred"
+    # (a bounded move). A "flexible" request, including the form's default,
+    # keeps it fixed, so relaxing a dose is always an explicit choice.
+    if normalized_type in MEDICATION_TASK_TYPES and value is not Flexibility.PREFERRED:
         return Flexibility.FIXED
     return value
 

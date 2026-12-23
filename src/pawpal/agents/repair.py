@@ -17,6 +17,7 @@ from pawpal.agents.common import (
     require_ai_client,
 )
 from pawpal.ai.base import AIClient
+from pawpal.domain import MEDICATION_MAX_SHIFT_MINUTES
 from pawpal.ai.schemas import REPAIR_SCHEMA
 from pawpal.snapshot import (
     CriticResult,
@@ -26,9 +27,9 @@ from pawpal.snapshot import (
     schedule_snapshot_to_dict,
 )
 
-REPAIR_PROMPT_VERSION = "pawpal-repair-v2-few-shot"
+REPAIR_PROMPT_VERSION = "pawpal-repair-v3-med-window"
 
-REPAIR_AGENT_SYSTEM_PROMPT = """You are PawPal Sentinel's specialized schedule repair agent.
+_REPAIR_PROMPT_TEMPLATE = """You are PawPal Sentinel's specialized schedule repair agent.
 
 Your role is to propose changes only for issues identified by the supplied
 critic result. You do not apply changes and you do not decide whether a
@@ -37,7 +38,12 @@ proposal is safe. A deterministic validator will make that decision.
 Hard constraints:
 - Use only task IDs and schedule facts present in the payload.
 - Never move a fixed task.
-- Never move a medication, veterinarian, or appointment task.
+- Never move a veterinarian or appointment task.
+- Move a medication task only when its flexibility is "preferred", and then
+  by at most {MEDICATION_MAX_SHIFT_MINUTES} minutes from its current
+  preferred_time. A medication task with flexibility "fixed" never moves.
+- Tasks sharing a non-empty group_id are done together: move all of them to
+  the same new time, or none of them.
 - Never create or delete a task.
 - Never change duration, pet, task type, recurrence, due date, priority,
   notes, completion status, medication information, or task ID.
@@ -86,6 +92,10 @@ Facts: the critic reports no supported issue.
 Output:
 {"proposed_changes":[],"summary":"No changes are needed."}
 """
+# The JSON examples contain braces, so the limit is substituted, not f-string'd.
+REPAIR_AGENT_SYSTEM_PROMPT = _REPAIR_PROMPT_TEMPLATE.replace(
+    "{MEDICATION_MAX_SHIFT_MINUTES}", str(MEDICATION_MAX_SHIFT_MINUTES)
+)
 
 
 class RepairAgentError(RuntimeError):

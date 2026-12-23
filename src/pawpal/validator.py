@@ -17,7 +17,13 @@ from datetime import datetime
 from collections.abc import Callable, Sequence
 
 from pawpal._util import hhmm_to_minutes, intervals_overlap
-from pawpal.domain import FIXED_TASK_TYPES, Owner
+from pawpal.domain import (
+    ALWAYS_FIXED_TASK_TYPES,
+    FIXED_TASK_TYPES,
+    MEDICATION_MAX_SHIFT_MINUTES,
+    MEDICATION_TASK_TYPES,
+    Owner,
+)
 from pawpal.persistence import atomic_write_json
 from pawpal.snapshot import (
     ALLOWED_REPAIR_ACTIONS,
@@ -354,7 +360,14 @@ class ScheduleValidator:
                 continue
 
             normalized_type = (snap_task.task_type or "").strip().lower()
-            is_protected = snap_task.flexibility == "fixed" or normalized_type in FIXED_TASK_TYPES
+            is_medication = normalized_type in MEDICATION_TASK_TYPES
+            is_protected = (
+                snap_task.flexibility == "fixed"
+                or normalized_type in ALWAYS_FIXED_TASK_TYPES
+                # Defense in depth: medication is only ever movable when the
+                # owner explicitly set it to "preferred".
+                or (is_medication and snap_task.flexibility != "preferred")
+            )
             if is_protected:
                 errors.append(f"{label}: cannot move a fixed/protected task ({snap_task.task_type}).")
                 fixed_tasks_unchanged = False
@@ -384,6 +397,14 @@ class ScheduleValidator:
                 continue
 
             start_minutes = hhmm_to_minutes(new_time)
+            shift = abs(start_minutes - hhmm_to_minutes(original_time))
+            if is_medication and shift > MEDICATION_MAX_SHIFT_MINUTES:
+                errors.append(
+                    f"{label}: medication can move at most {MEDICATION_MAX_SHIFT_MINUTES} "
+                    f"minutes from its set time (proposed {shift})."
+                )
+                medication_tasks_unchanged = False
+                continue
             end_minutes = start_minutes + snap_task.duration_minutes
             if not (avail_start <= start_minutes and end_minutes <= avail_end):
                 errors.append(f"{label}: proposed time {new_time} falls outside owner availability.")

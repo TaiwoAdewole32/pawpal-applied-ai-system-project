@@ -266,3 +266,29 @@ def test_unreadable_data_file_is_backed_up_and_app_still_starts(tmp_path, monkey
     assert not at.exception
     assert any("unreadable" in e for e in errors(at))
     assert list(tmp_path.glob("data.json.corrupt-*"))
+
+
+def test_overlapping_fixed_tasks_explain_why_nothing_moves(app):
+    """Two Fixed tasks that clash can't be repaired; say so and say what to do."""
+    with_owner_and_pets(app, "Mochi")
+    goto(app, "Schedule a Task")
+    add_task(app, "Pill A", "Mediciation", 20, 11, flexibility="Fixed")
+    add_task(app, "Pill B", "Mediciation", 10, 11, flexibility="Fixed")
+    first, second = owner_of(app).scheduler.tasks
+
+    goto(app, "AI Review")
+    defer = {
+        "proposed_changes": [
+            {"task_id": t.taskId, "action": "defer_for_review", "original_time": "11:00",
+             "new_time": None, "reason": "Both tasks are fixed."}
+            for t in (first, second)
+        ],
+        "summary": "Defer the fixed-task conflict for review.",
+    }
+    app.session_state["ai_client"].responses[:] = [_critic((first.taskId, second.taskId)), defer]
+    widget(app.button, "Generate AI Review").click().run()
+
+    assert not app.exception
+    message = next(w.value for w in app.warning if "all Fixed" in w.value)
+    assert "Pill A (Mochi) and Pill B (Mochi)" in message
+    assert first.preferredTime == second.preferredTime == dt.time(11)

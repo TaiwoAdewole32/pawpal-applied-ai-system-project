@@ -4,12 +4,26 @@ import uuid
 import pandas as pd
 import streamlit as st
 from dotenv import dotenv_values, find_dotenv
+from pawpal.domain import (
+    ALWAYS_FIXED_TASK_TYPES,
+    MEDICATION_MAX_SHIFT_MINUTES,
+    MEDICATION_TASK_TYPES,
+)
 from pawpal.domain import CorruptDataError, Pet, Priority, Task, Owner, Flexibility, format_time, format_duration
 from pawpal.demo_data import SAMPLE_SPAN_MINUTES, add_sample_pets_and_tasks, can_add_samples
 from pawpal.persistence import backup_corrupt_file
 from pawpal.storage import FileStore, OwnerStore, SqlStore, StorageError
+from pawpal.usage import (
+    MemoryUsageCounter,
+    SqlUsageCounter,
+    UsageCounter,
+    UsageLimits,
+    blocked_reason,
+    remaining_for_user,
+    utc_today,
+)
 from pawpal.ai.base import AIClient, AIConfigError
-from pawpal.ai.factory import create_ai_client
+from pawpal.ai.factory import create_ai_client, resolve_provider
 from pawpal.sentinel import PawPalSentinel, WorkflowStatus, ApprovalStatus
 from pawpal.snapshot import build_schedule_snapshot
 
@@ -736,6 +750,34 @@ def render_final_schedule_confirmation(owner: Owner) -> None:
 
 
 # ── Phase 6.8: Controlled UI error states ───────────────────────────────────
+def _fixed_conflict_pairs(run: object) -> list[tuple[str, str]]:
+    """Display names of conflicting task pairs where neither task may move."""
+    tasks = _snapshot_task_lookup(run)
+
+    def protected(task) -> bool:
+        # Mirrors ScheduleValidator: medication set to Preferred may move.
+        task_type = (getattr(task, "task_type", "") or "").strip().lower()
+        flexibility = getattr(task, "flexibility", None)
+        return (
+            flexibility == "fixed"
+            or task_type in ALWAYS_FIXED_TASK_TYPES
+            or (task_type in MEDICATION_TASK_TYPES and flexibility != "preferred")
+        )
+
+    def label(task) -> str:
+        name = _bounded_display_text(getattr(task, "task_name", None), "Unnamed task", max_chars=100)
+        pet = _bounded_display_text(getattr(task, "pet_name", None), "", max_chars=100)
+        return f"{name} ({pet})" if pet else name
+
+    pairs = []
+    for conflict in getattr(run, "conflicts", ()) or ():
+        a = tasks.get(getattr(conflict, "task_id_a", None))
+        b = tasks.get(getattr(conflict, "task_id_b", None))
+        if a is not None and b is not None and protected(a) and protected(b):
+            pairs.append((label(a), label(b)))
+    return pairs
+
+
 def _safe_workflow_message(run: object, status: str) -> str:
     """Convert workflow results, including old raw SDK errors, into safe UI text."""
     raw_message = _bounded_display_text(getattr(run, "message", None), max_chars=1_000)
@@ -870,10 +912,21 @@ def render_sentinel_state_summary(owner: Owner) -> None:
     if status == WorkflowStatus.HUMAN_REVIEW_REQUIRED.value:
         validation = getattr(run, "final_validation", None)
         if validation is None or getattr(validation, "valid", False) is True:
-            st.warning(
-                "Sentinel could not produce a movable repair that can be safely "
-                "approved. Keep the current schedule and review the conflict manually."
-            )
+            fixed_pairs = _fixed_conflict_pairs(run)
+            if fixed_pairs:
+                clashes = "; ".join(f"{a} and {b}" for a, b in fixed_pairs)
+                st.warning(
+                    f"These tasks overlap but are all Fixed, so Sentinel won't move "
+                    f"them: {clashes}. To resolve it, change one task's time, or edit "
+                    "one to Preferred (for medication, this lets Sentinel move it "
+                    f"by up to {MEDICATION_MAX_SHIFT_MINUTES} minutes; vet appointments "
+                    "always stay fixed), then run the review again."
+                )
+            else:
+                st.warning(
+                    "Sentinel could not produce a movable repair that can be safely "
+                    "approved. Keep the current schedule and review the conflict manually."
+                )
         return
 
     if status == WorkflowStatus.INVALID_AI_OUTPUT.value:
@@ -993,6 +1046,14 @@ def time_picker(
         return None
     hour24 = (hour % 12) + (12 if ampm == "PM" else 0)
     return datetime.time(hour24, int(minute))
+
+
+_FLEXIBILITY_HELP = (
+    "Fixed tasks never move. Preferred tasks may move a little. Flexible tasks "
+    "may move anywhere within your availability. Medication is Fixed unless you "
+    f"choose Preferred, which lets the AI move it by up to {MEDICATION_MAX_SHIFT_MINUTES} "
+    "minutes (choosing Flexible keeps it Fixed). Vet appointments always stay Fixed."
+)
 
 
 _PAST_MIDNIGHT_MESSAGE = (
@@ -1205,10 +1266,7 @@ def render_task_card(t: Task, owner: "Owner", key_prefix: str) -> None:
                             t.flexibility.value
                         ),
                         key=f"edit_tflex_{key_prefix}_{t.taskId}",
-                        help=(
-                            "Protected task types such as medication are always "
-                            "saved as fixed."
-                        ),
+                        help=_FLEXIBILITY_HELP,
                     )
                     edit_pref_time = time_picker(
                         "Preferred time",
@@ -1434,6 +1492,28 @@ def _normalize_database_url(url: str) -> str:
         query = {k: v for k, v in parsed.query.items() if k not in ("sslmode", "channel_binding")}
         parsed = parsed.set(drivername="postgresql+pg8000", query=query)
     return parsed.render_as_string(hide_password=False)
+
+
+@st.cache_resource
+def _get_usage_counter(url: str | None) -> UsageCounter:
+    """Database mode shares counts through the database; file mode keeps them in memory."""
+    if url is None:
+        return MemoryUsageCounter()
+    return SqlUsageCounter(_get_sql_store(url).engine)
+
+
+def _usage_counter() -> UsageCounter:
+    if _storage_mode() == "database":
+        return _get_usage_counter(_database_url())
+    return _get_usage_counter(None)
+
+
+def _usage_limits() -> UsageLimits:
+    """Daily AI review limits; blank settings mean unlimited. Raises ValueError."""
+    return UsageLimits.parse(
+        _setting("PAWPAL_MAX_REVIEWS_PER_USER_DAY"),
+        _setting("PAWPAL_MAX_REVIEWS_PER_DAY"),
+    )
 
 
 def _store() -> OwnerStore:
@@ -1924,11 +2004,7 @@ def render_task_section() -> None:
                 "Flexibility",
                 ["Fixed", "Preferred", "Flexible"],
                 index=2,
-                help=(
-                    "Fixed tasks cannot move. Preferred tasks may move slightly. "
-                    "Flexible tasks may move within owner availability. Protected "
-                    "task types such as medication are always saved as fixed."
-                ),
+                help=_FLEXIBILITY_HELP,
             )
             # Options are pet IDs, not Pet objects: Streamlit returns a copy of
             # object values, and a copied Pet detaches the task from its pet.
@@ -2169,6 +2245,38 @@ def render_schedule_section() -> None:
     render_current_schedule(owner)
 
 
+def _review_quota_or_explain() -> tuple[UsageLimits | None, UsageCounter | None, str]:
+    """Load the daily AI limits; explain and return (None, ...) when blocked."""
+    try:
+        limits = _usage_limits()
+    except ValueError as exc:
+        # Fail closed: a typo in a limit must never mean "unlimited".
+        st.error(f"{exc} AI review is off until the setting is fixed.")
+        return None, None, ""
+    if not limits.enabled:
+        return limits, None, ""
+    user_id = _current_user_id()
+    counter = _usage_counter()
+    try:
+        reason = blocked_reason(counter, limits, user_id, utc_today())
+    except StorageError as exc:
+        st.error(f"{exc} Please refresh the page to try again.")
+        return None, None, ""
+    if reason is not None:
+        st.info(reason)
+        return None, None, ""
+    return limits, counter, user_id
+
+
+def _render_reviews_left(limits: UsageLimits, counter: UsageCounter, user_id: str) -> None:
+    try:
+        left = remaining_for_user(counter, limits, user_id, utc_today())
+    except StorageError:
+        return
+    if left is not None:
+        st.caption(f"{left} of {limits.per_user} AI reviews left today (resets at midnight UTC).")
+
+
 def render_ai_generation_control(owner: Owner) -> None:
     ai_warning = st.session_state.get("ai_config_warning")
     if isinstance(ai_warning, str) and ai_warning.strip():
@@ -2204,7 +2312,28 @@ def render_ai_generation_control(owner: Owner) -> None:
         )
         return
 
-    if st.button("Generate AI Review", type="primary", width="stretch"):
+    limits, counter, user_id = _review_quota_or_explain()
+    if limits is None:
+        st.button("Generate AI Review", disabled=True, width="stretch")
+        return
+
+    clicked = st.button("Generate AI Review", type="primary", width="stretch")
+    if clicked and limits.enabled:
+        # Count the request before any AI call, re-checking at click time so
+        # repeated clicks or failing calls can't get around the limit.
+        try:
+            reason = blocked_reason(counter, limits, user_id, utc_today())
+            if reason is None:
+                counter.record(user_id, utc_today())
+        except StorageError as exc:
+            st.error(f"{exc} Please try again in a moment.")
+            return
+        if reason is not None:
+            st.info(reason)
+            return
+    if limits.enabled:
+        _render_reviews_left(limits, counter, user_id)
+    if clicked:
         progress = st.progress(0, text="Preparing the current schedule...")
         progress.progress(20, text="Creating the draft schedule...")
         progress.progress(45, text="Reviewing conflicts and task flexibility...")
@@ -2514,6 +2643,7 @@ def _render_account_controls() -> None:
     display_name = st.user.get("name") or st.user.get("email") or "your account"
     st.caption(f"Signed in as {display_name}")
     st.button("Sign out", key="sign_out", width="stretch", on_click=st.logout)
+    _render_privacy_notice()
     with st.expander("Delete my data"):
         st.caption(
             "Permanently deletes your owner profile, pets and tasks from PawPal. "
@@ -2537,6 +2667,42 @@ def _render_account_controls() -> None:
             clear_pending_sentinel_review()
             _flash_success("Your data was deleted.")
             st.rerun()
+
+
+PRIVACY_NOTICE = """
+**What PawPal saves.** Your owner name and availability, your pets and their
+tasks. They're stored privately under an anonymous account ID from Google;
+your email address is not stored. PawPal also counts how many AI reviews you
+request each day, to keep usage within limits; those counts are deleted
+automatically after a week.
+
+**What the AI sees.** Only when you choose *Generate AI Review*: your owner
+name, pet names, and each task's name, type, time, duration, priority and
+flexibility are sent to the AI service ({provider}) to check the schedule.
+Task notes and pets' food and medication details are never sent. The AI
+service handles that data under its own terms.
+
+**Please don't** put sensitive personal or medical details in names or notes.
+
+**Your control.** *Delete my data* in the sidebar permanently removes your
+profile, pets and tasks.
+"""
+
+
+_PROVIDER_NAMES = {"gemini": "Google Gemini", "anthropic": "Anthropic Claude"}
+
+
+def _ai_provider_name() -> str:
+    """Name the provider AI review would use, for the privacy notice."""
+    try:
+        return _PROVIDER_NAMES[resolve_provider()]
+    except (AIConfigError, KeyError):
+        return "the configured AI provider"
+
+
+def _render_privacy_notice() -> None:
+    with st.expander("Privacy"):
+        st.markdown(PRIVACY_NOTICE.format(provider=_ai_provider_name()))
 
 
 def _render_sign_in_gate() -> bool:
@@ -2568,6 +2734,7 @@ def _render_sign_in_gate() -> bool:
         args=(provider,),
         disabled=not configured,
     )
+    _render_privacy_notice()
     return False
 
 

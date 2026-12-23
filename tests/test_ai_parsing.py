@@ -533,7 +533,7 @@ def test_repair_prompt_contains_all_three_few_shot_scenarios():
     assert '"task_id":"walk-1","action":"move"' in REPAIR_AGENT_SYSTEM_PROMPT
     assert '"action":"defer_for_review"' in REPAIR_AGENT_SYSTEM_PROMPT
     assert '"proposed_changes":[]' in REPAIR_AGENT_SYSTEM_PROMPT
-    assert REPAIR_PROMPT_VERSION == "pawpal-repair-v2-few-shot"
+    assert REPAIR_PROMPT_VERSION == "pawpal-repair-v3-med-window"
 
 
 def test_valid_repair_response(snapshot, rules, critic_result, valid_repair_payload):
