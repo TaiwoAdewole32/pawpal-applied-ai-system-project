@@ -2564,11 +2564,21 @@ def _load_owner_into_session() -> None:
         try:
             loaded = _store().load(_current_user_id())
         except CorruptDataError:
+            # Never start this user on an empty profile: their next save would
+            # overwrite the real data. Unreadable data here almost always means
+            # a bug in a new app version, so keep a copy and stop; once the
+            # code is fixed, the untouched row loads normally again.
+            try:
+                _store().backup(_current_user_id())
+            except StorageError:
+                pass  # the original row is still untouched either way
             st.error(
-                "Your saved data couldn't be read, so you're starting with an empty "
-                "profile. Saving will replace the unreadable data."
+                "Your saved pets and tasks couldn't be loaded right now. They are "
+                "safe and unchanged. Please try again later."
             )
-            loaded = None
+            with st.sidebar:  # signing out and deleting must still work
+                _render_account_controls()
+            st.stop()
         except StorageError as exc:
             st.error(f"{exc} Please refresh the page to try again.")
             st.stop()

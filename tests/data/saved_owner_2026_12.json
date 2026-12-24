@@ -1,0 +1,107 @@
+{
+  "name": "Avery",
+  "startTime": "07:00:00",
+  "endTime": "19:00:00",
+  "preferences": {},
+  "pets": [
+    {
+      "petId": "pet-mochi",
+      "name": "Mochi",
+      "species": "Dog",
+      "breed": "Shiba Inu",
+      "age": 3,
+      "foodType": "Dry kibble",
+      "medication": "Joint supplement",
+      "energyLevel": 8,
+      "careNeeds": []
+    },
+    {
+      "petId": "pet-jack",
+      "name": "Jack",
+      "species": "Dog",
+      "breed": "",
+      "age": 4,
+      "foodType": "Kibble",
+      "medication": "none",
+      "energyLevel": 6,
+      "careNeeds": []
+    }
+  ],
+  "tasks": [
+    {
+      "taskId": "t-walk-mochi",
+      "taskName": "Morning Walk",
+      "taskType": "walk",
+      "durationMinutes": 30,
+      "priority": "medium",
+      "petId": "pet-mochi",
+      "preferredTime": "08:00:00",
+      "recurrence": "daily",
+      "dueDate": "2026-12-24",
+      "completed": false,
+      "notes": "",
+      "flexibility": "flexible",
+      "groupId": "g-walk"
+    },
+    {
+      "taskId": "t-walk-jack",
+      "taskName": "Morning Walk",
+      "taskType": "walk",
+      "durationMinutes": 30,
+      "priority": "medium",
+      "petId": "pet-jack",
+      "preferredTime": "08:00:00",
+      "recurrence": "daily",
+      "dueDate": "2026-12-24",
+      "completed": false,
+      "notes": "",
+      "flexibility": "flexible",
+      "groupId": "g-walk"
+    },
+    {
+      "taskId": "t-pill",
+      "taskName": "Joint pill",
+      "taskType": "medication",
+      "durationMinutes": 5,
+      "priority": "high",
+      "petId": "pet-mochi",
+      "preferredTime": "12:00:00",
+      "recurrence": "none",
+      "dueDate": "2026-12-24",
+      "completed": false,
+      "notes": "with food",
+      "flexibility": "preferred",
+      "groupId": ""
+    },
+    {
+      "taskId": "t-vet",
+      "taskName": "Checkup",
+      "taskType": "vet appointment",
+      "durationMinutes": 60,
+      "priority": "high",
+      "petId": "pet-jack",
+      "preferredTime": "15:30:00",
+      "recurrence": "weekly",
+      "dueDate": "2026-12-24",
+      "completed": false,
+      "notes": "",
+      "flexibility": "fixed",
+      "groupId": ""
+    },
+    {
+      "taskId": "t-feed",
+      "taskName": "Breakfast",
+      "taskType": "feeding",
+      "durationMinutes": 15,
+      "priority": "high",
+      "petId": "pet-jack",
+      "preferredTime": "07:00:00",
+      "recurrence": "none",
+      "dueDate": "2026-12-24",
+      "completed": true,
+      "notes": "",
+      "flexibility": "preferred",
+      "groupId": ""
+    }
+  ]
+}

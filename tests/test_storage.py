@@ -107,6 +107,64 @@ def test_unreadable_row_raises_corrupt_data(store, engine):
         store.load("user-a")
 
 
+def _write_raw(engine, user_id, raw):
+    with engine.begin() as conn:
+        conn.execute(
+            sa.text(
+                f"insert into {SqlStore.TABLE} (user_id, data, updated_at) "
+                "values (:u, :d, CURRENT_TIMESTAMP)"
+            ),
+            {"u": user_id, "d": raw},
+        )
+
+
+def _backups(engine, user_id):
+    with engine.connect() as conn:
+        return conn.execute(
+            sa.text(f"select data from {SqlStore.BACKUP_TABLE} where user_id = :u"),
+            {"u": user_id},
+        ).scalars().all()
+
+
+def test_backup_copies_the_row_once_and_leaves_it_untouched(store, engine):
+    _write_raw(engine, "user-a", "{broken")
+    assert store.backup("user-a") is True
+    assert store.backup("user-a") is True  # a rerun must not pile up copies
+    assert _backups(engine, "user-a") == ["{broken"]
+    with pytest.raises(CorruptDataError):  # the original is still there
+        store.load("user-a")
+
+
+def test_backup_without_a_row_does_nothing(store, engine):
+    assert store.backup("nobody") is False
+    assert _backups(engine, "nobody") == []
+
+
+def test_backup_keeps_a_new_copy_when_the_row_changes(store, engine):
+    _write_raw(engine, "user-a", "{broken")
+    store.backup("user-a")
+    with engine.begin() as conn:
+        conn.execute(sa.text(f"update {SqlStore.TABLE} set data = '{{other' where user_id = 'user-a'"))
+    store.backup("user-a")
+    assert sorted(_backups(engine, "user-a")) == ["{broken", "{other"]
+
+
+def test_delete_also_removes_backups_for_that_user_only(store, engine):
+    _write_raw(engine, "user-a", "{a")
+    _write_raw(engine, "user-b", "{b")
+    store.backup("user-a")
+    store.backup("user-b")
+    store.delete("user-a")
+    assert _backups(engine, "user-a") == []
+    assert _backups(engine, "user-b") == ["{b"]
+
+
+def test_backup_table_stores_no_name_or_email_columns(engine):
+    SqlStore(engine)
+    columns = {c["name"] for c in sa.inspect(engine).get_columns(SqlStore.BACKUP_TABLE)}
+    assert columns == {"id", "user_id", "data", "backed_up_at"}
+
+
 def test_database_errors_surface_as_storage_error(store, monkeypatch):
     def fail(*args, **kwargs):
         raise sa.exc.OperationalError("stmt", {}, Exception("db down"))
@@ -116,6 +174,8 @@ def test_database_errors_surface_as_storage_error(store, monkeypatch):
         store.save("user-a", _owner())
     with pytest.raises(StorageError):
         store.delete("user-a")
+    with pytest.raises(StorageError):
+        store.backup("user-a")
 
 
 @pytest.mark.parametrize("bad_id", ["", "   ", None])
@@ -222,6 +282,30 @@ def test_each_account_gets_its_own_saved_data(db_app):
     avery_returns = db_app(_signed_in("google-avery", "Avery"))
     assert avery_returns.session_state["owner"].name == "Avery"
     assert not Path("data.json").exists()  # nothing written to the local file
+
+
+def test_unreadable_saved_data_is_kept_safe_and_never_replaced(db_app, tmp_path):
+    """A row this version can't read must not be treated as 'no data yet':
+    the next save would overwrite the user's real pets and tasks."""
+    engine = sa.create_engine(f"sqlite:///{tmp_path / 'app.db'}")
+    SqlStore(engine)
+    _write_raw(engine, "google-avery", '{"name": "Avery", "future_format": true}')
+
+    at = db_app(_signed_in("google-avery", "Avery"))
+    assert not at.exception
+    assert any("safe and unchanged" in e.value for e in at.error)
+    assert "owner" not in at.session_state
+    assert not any(w.label == "Owner name" for w in at.text_input)
+    sidebar_labels = {b.label for b in at.sidebar.button}
+    assert {"Sign out", "Delete my data"} <= sidebar_labels
+
+    at.run()  # reruns must not pile up backup copies
+    with engine.connect() as conn:
+        row = conn.execute(
+            sa.text(f"select data from {SqlStore.TABLE} where user_id = 'google-avery'")
+        ).scalar_one()
+    assert row == '{"name": "Avery", "future_format": true}'
+    assert _backups(engine, "google-avery") == [row]
 
 
 def test_delete_my_data_needs_confirmation_and_removes_everything(db_app):

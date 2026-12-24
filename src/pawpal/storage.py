@@ -73,6 +73,9 @@ class SqlStore:
     """
 
     TABLE = "pawpal_owners"
+    # Copies of rows the app could not read, kept so no data is ever lost to
+    # a bug in a new version. Removed with the user's other data on delete.
+    BACKUP_TABLE = "pawpal_owner_backups"
 
     def __init__(self, engine) -> None:
         import sqlalchemy as sa
@@ -86,6 +89,14 @@ class SqlStore:
             sa.Column("user_id", sa.String(255), primary_key=True),
             sa.Column("data", sa.Text, nullable=False),
             sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
+        )
+        self.backup_table = sa.Table(
+            self.BACKUP_TABLE,
+            metadata,
+            sa.Column("id", sa.Integer, primary_key=True, autoincrement=True),
+            sa.Column("user_id", sa.String(255), nullable=False, index=True),
+            sa.Column("data", sa.Text, nullable=False),
+            sa.Column("backed_up_at", sa.DateTime(timezone=True), nullable=False),
         )
         try:
             metadata.create_all(engine, checkfirst=True)
@@ -120,6 +131,40 @@ class SqlStore:
             raise CorruptDataError(
                 f"Saved data for this account could not be read ({type(exc).__name__})."
             ) from exc
+
+    def backup(self, user_id: str) -> bool:
+        """Copy the user's current row, readable or not, into the backup table.
+
+        Returns False when there is no row to copy. The original row is left
+        exactly as it was.
+        """
+        sa = self._sa
+        user_id = self._require_user(user_id)
+        try:
+            with self.engine.begin() as conn:
+                raw = conn.execute(
+                    sa.select(self.table.c.data).where(self.table.c.user_id == user_id)
+                ).scalar_one_or_none()
+                if raw is None:
+                    return False
+                already_kept = conn.execute(
+                    sa.select(self.backup_table.c.id).where(
+                        self.backup_table.c.user_id == user_id,
+                        self.backup_table.c.data == raw,
+                    ).limit(1)
+                ).first()
+                if already_kept is not None:  # the page retries on every rerun
+                    return True
+                conn.execute(
+                    sa.insert(self.backup_table).values(
+                        user_id=user_id, data=raw, backed_up_at=datetime.now(timezone.utc)
+                    )
+                )
+        except sa.exc.SQLAlchemyError as exc:
+            raise StorageError(
+                f"Your saved data could not be backed up ({type(exc).__name__})."
+            ) from None
+        return True
 
     def save(self, user_id: str, owner: Owner) -> None:
         sa = self._sa
@@ -160,6 +205,9 @@ class SqlStore:
         try:
             with self.engine.begin() as conn:
                 conn.execute(sa.delete(self.table).where(self.table.c.user_id == user_id))
+                conn.execute(
+                    sa.delete(self.backup_table).where(self.backup_table.c.user_id == user_id)
+                )
         except sa.exc.SQLAlchemyError as exc:
             raise StorageError(
                 f"Your data could not be deleted ({type(exc).__name__})."
