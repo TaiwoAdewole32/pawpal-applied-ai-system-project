@@ -26,7 +26,6 @@ from pawpal.domain import (
     format_duration,
     format_time,
 )
-from pawpal.demo_data import SAMPLE_SPAN_MINUTES, add_sample_pets_and_tasks, can_add_samples
 from pawpal.persistence import backup_corrupt_file
 from pawpal.storage import FileStore, OwnerStore, SqlStore, StorageError
 from pawpal.usage import (
@@ -34,8 +33,8 @@ from pawpal.usage import (
     SqlUsageCounter,
     UsageCounter,
     UsageLimits,
-    blocked_reason,
-    remaining_for_user,
+    UsageStatus,
+    usage_status,
     utc_today,
 )
 from pawpal.ai.base import AIClient, AIConfigError
@@ -1707,34 +1706,6 @@ def render_owner_section() -> None:
             )
 
 
-def _render_sample_data_offer(owner: Owner) -> None:
-    """Offer optional sample pets and tasks to try the app quickly."""
-    if not can_add_samples(owner):
-        st.caption(
-            f"Sample data needs at least {SAMPLE_SPAN_MINUTES} minutes of availability."
-        )
-        return
-    if st.button(
-        "Add sample pets and tasks",
-        key="add_sample_data",
-        help="Adds Mochi (dog) and Luna (cat) with a few tasks inside your "
-        "availability, including a medication/walk overlap for the AI to review.",
-    ):
-        try:
-            add_sample_pets_and_tasks(owner)
-        except ValueError as exc:
-            st.error(str(exc))
-            return
-        _invalidate_generated_schedule(owner)
-        clear_pending_sentinel_review()
-        if not _safe_save_owner(owner):
-            for pet in list(owner.pets):
-                owner.removePet(pet)
-            return
-        _flash_success("Sample pets and tasks added.")
-        st.rerun()
-
-
 def render_pet_section() -> None:
     st.header("Pets")
     st.caption("Add a pet or update an existing pet profile.")
@@ -1806,7 +1777,6 @@ def render_pet_section() -> None:
     st.subheader("Saved Pets")
     if not owner.pets:
         st.info("No pets have been added yet.")
-        _render_sample_data_offer(owner)
         return
 
     species_options = ["Dog", "Cat", "Other"]
@@ -2271,36 +2241,36 @@ def render_schedule_section() -> None:
     render_current_schedule(owner)
 
 
-def _review_quota_or_explain() -> tuple[UsageLimits | None, UsageCounter | None, str]:
-    """Load the daily AI limits; explain and return (None, ...) when blocked."""
+def _review_quota_or_explain() -> tuple[UsageLimits | None, UsageCounter | None, str, UsageStatus | None]:
+    """Load the daily AI limits with one database read; explain when blocked.
+
+    Returns (None, ...) when AI review must stay off. Runs in the same script
+    run as a button click, so this read is also the click-time check.
+    """
     try:
         limits = _usage_limits()
     except ValueError as exc:
         # Fail closed: a typo in a limit must never mean "unlimited".
         st.error(f"{exc} AI review is off until the setting is fixed.")
-        return None, None, ""
+        return None, None, "", None
     if not limits.enabled:
-        return limits, None, ""
+        return limits, None, "", None
     user_id = _current_user_id()
     counter = _usage_counter()
     try:
-        reason = blocked_reason(counter, limits, user_id, utc_today())
+        status = usage_status(counter, limits, user_id, utc_today())
     except StorageError as exc:
         st.error(f"{exc} Please refresh the page to try again.")
-        return None, None, ""
-    if reason is not None:
-        st.info(reason)
-        return None, None, ""
-    return limits, counter, user_id
+        return None, None, "", None
+    if status.reason is not None:
+        st.info(status.reason)
+        return None, None, "", None
+    return limits, counter, user_id, status
 
 
-def _render_reviews_left(limits: UsageLimits, counter: UsageCounter, user_id: str) -> None:
-    try:
-        left = remaining_for_user(counter, limits, user_id, utc_today())
-    except StorageError:
-        return
-    if left is not None:
-        st.caption(f"{left} of {limits.per_user} AI reviews left today (resets at midnight UTC).")
+def _render_reviews_left(limits: UsageLimits, remaining: int | None) -> None:
+    if remaining is not None:
+        st.caption(f"{remaining} of {limits.per_user} AI reviews left today (resets at midnight UTC).")
 
 
 def render_ai_generation_control(owner: Owner) -> None:
@@ -2338,27 +2308,25 @@ def render_ai_generation_control(owner: Owner) -> None:
         )
         return
 
-    limits, counter, user_id = _review_quota_or_explain()
+    limits, counter, user_id, status = _review_quota_or_explain()
     if limits is None:
         st.button("Generate AI Review", disabled=True, width="stretch")
         return
 
     clicked = st.button("Generate AI Review", type="primary", width="stretch")
+    remaining = status.remaining if status is not None else None
     if clicked and limits.enabled:
-        # Count the request before any AI call, re-checking at click time so
-        # repeated clicks or failing calls can't get around the limit.
+        # Count the request before any AI call, so repeated clicks or failing
+        # calls can't get around the limit.
         try:
-            reason = blocked_reason(counter, limits, user_id, utc_today())
-            if reason is None:
-                counter.record(user_id, utc_today())
+            counter.record(user_id, utc_today())
         except StorageError as exc:
             st.error(f"{exc} Please try again in a moment.")
             return
-        if reason is not None:
-            st.info(reason)
-            return
+        if remaining is not None:
+            remaining -= 1
     if limits.enabled:
-        _render_reviews_left(limits, counter, user_id)
+        _render_reviews_left(limits, remaining)
     if clicked:
         progress = st.progress(0, text="Preparing the current schedule...")
         progress.progress(20, text="Creating the draft schedule...")
@@ -2414,7 +2382,9 @@ def _render_page_chrome() -> None:
         page_title="PawPal+",
         page_icon="🐾",
         layout="wide",
-        initial_sidebar_state="locked",
+        # "auto": open on wide screens, collapsed behind a toggle on phones.
+        # ("locked" kept it permanently open, which hid it entirely on mobile.)
+        initial_sidebar_state="auto",
     )
     st.title("🐾 PawPal+")
 
@@ -2426,9 +2396,13 @@ def _render_page_chrome() -> None:
         """
         <style>
         /* Hide Streamlit's built-in chrome: the colored top decoration bar,
-           the hamburger/menu toolbar, and the running-status widget. */
+           the toolbar's menu/deploy/action buttons, and the running-status
+           widget. The toolbar itself stays, because it holds the button
+           that reopens the sidebar (the only way in on a phone). */
         div[data-testid="stDecoration"],
-        div[data-testid="stToolbar"],
+        div[data-testid="stToolbarActions"],
+        div[data-testid="stAppDeployButton"],
+        div[data-testid="stMainMenu"],
         div[data-testid="stStatusWidget"],
         #MainMenu {
             display: none !important;

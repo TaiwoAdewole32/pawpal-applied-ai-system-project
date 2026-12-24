@@ -187,3 +187,17 @@ def test_welcome_screen_has_a_privacy_notice(tmp_path, monkeypatch):
     assert "Google Gemini" in text
     assert "email address is not stored" in text
     assert "never sent" in text
+
+
+def test_sql_counts_reads_user_and_total_in_one_query(engine):
+    from sqlalchemy import event
+
+    counter = SqlUsageCounter(engine)
+    for user in ("a", "a", "b"):
+        counter.record(user, DAY)
+    queries = []
+    event.listen(engine, "before_cursor_execute", lambda *a: queries.append(1))
+    assert counter.counts("a", DAY) == (2, 3)
+    assert counter.counts("nobody", DAY) == (0, 3)
+    assert counter.counts("a", DAY + dt.timedelta(days=1)) == (0, 0)
+    assert len(queries) == 3  # one per call

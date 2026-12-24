@@ -1,4 +1,4 @@
-"""Per-user storage (FileStore / SqlStore), sample data, and sign-in flows.
+"""Per-user storage (FileStore / SqlStore) and sign-in flows.
 
 SqlStore runs against a real SQLite database file, the same SQLAlchemy code
 path as Postgres. App-level tests use AppTest with ``at.user`` to simulate
@@ -14,7 +14,6 @@ import pytest
 import sqlalchemy as sa
 from streamlit.testing.v1 import AppTest
 
-from pawpal.demo_data import SAMPLE_SPAN_MINUTES, add_sample_pets_and_tasks, can_add_samples
 from pawpal.domain import CorruptDataError, Owner, Pet, Priority, Task
 from pawpal.sentinel import ApprovalStatus, PawPalSentinel
 from pawpal.storage import FileStore, SqlStore, StorageError
@@ -167,39 +166,6 @@ def test_successful_approval_is_saved_to_the_database(store):
     assert saved_walk.preferredTime == dt.time(9)
 
 
-# --- sample data ------------------------------------------------------------
-
-
-def test_sample_data_fits_the_owners_window_and_has_a_conflict():
-    owner = Owner("Avery", dt.time(9, 30), dt.time(12), {})
-    add_sample_pets_and_tasks(owner)
-    assert [p.name for p in owner.pets] == ["Mochi", "Luna"]
-    start = 9 * 60 + 30
-    for task in owner.scheduler.tasks:
-        begins = task.preferredTime.hour * 60 + task.preferredTime.minute
-        assert start <= begins and begins + task.durationMinutes <= 12 * 60
-        assert task.pet in owner.pets
-    medication = next(t for t in owner.scheduler.tasks if t.taskType == "medication")
-    assert medication.flexibility.value == "fixed"
-    assert owner.scheduler.detectConflicts()  # medication and walk overlap
-
-
-def test_sample_data_needs_a_long_enough_window():
-    end_minutes = 9 * 60 + SAMPLE_SPAN_MINUTES - 1  # one minute too short
-    short = Owner("Avery", dt.time(9), dt.time(end_minutes // 60, end_minutes % 60), {})
-    assert not can_add_samples(short)
-    with pytest.raises(ValueError):
-        add_sample_pets_and_tasks(short)
-
-
-def test_sample_data_refuses_to_duplicate_a_pet_name():
-    owner = Owner("Avery", dt.time(7), dt.time(19), {})
-    owner.addPet(Pet("mochi", "Dog", "", 1, "Kibble", "none", 5))
-    with pytest.raises(ValueError, match="already have a pet"):
-        add_sample_pets_and_tasks(owner)
-    assert len(owner.pets) == 1
-
-
 # --- app in database mode (simulated Google sign-in) ------------------------
 
 
@@ -256,17 +222,6 @@ def test_each_account_gets_its_own_saved_data(db_app):
     avery_returns = db_app(_signed_in("google-avery", "Avery"))
     assert avery_returns.session_state["owner"].name == "Avery"
     assert not Path("data.json").exists()  # nothing written to the local file
-
-
-def test_sample_data_button_on_empty_pets_page(db_app):
-    at = db_app(_signed_in("google-avery", "Avery"))
-    _create_owner(at, "Avery")
-    at.sidebar.radio(key="pawpal_active_section").set_value("Pets").run()
-    at.button(key="add_sample_data").click().run()
-    assert not at.exception
-    assert [p.name for p in at.session_state["owner"].pets] == ["Mochi", "Luna"]
-    again = db_app(_signed_in("google-avery", "Avery"))
-    assert len(again.session_state["owner"].scheduler.tasks) == 4
 
 
 def test_delete_my_data_needs_confirmation_and_removes_everything(db_app):

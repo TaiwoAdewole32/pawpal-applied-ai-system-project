@@ -66,28 +66,45 @@ class UsageCounter(Protocol):
 
     def total(self, day: date) -> int: ...
 
+    def counts(self, user_id: str, day: date) -> tuple[int, int]:
+        """(this user's count, everyone's total) for the day, in one read."""
+        ...
+
     def record(self, user_id: str, day: date) -> None: ...
+
+
+@dataclass(frozen=True)
+class UsageStatus:
+    """Today's quota for one user, from a single read of the counter."""
+
+    reason: str | None  # why a new review is blocked, or None if allowed
+    remaining: int | None  # reviews this user has left today; None = unlimited
+
+
+def usage_status(counter: UsageCounter, limits: UsageLimits, user_id: str, day: date) -> UsageStatus:
+    user_count, total = counter.counts(user_id, day)
+    remaining = None if limits.per_user is None else max(0, limits.per_user - user_count)
+    reason = None
+    if limits.per_day is not None and total >= limits.per_day:
+        reason = (
+            "AI review has reached today's limit for everyone using PawPal. "
+            "It resets at midnight UTC; normal scheduling still works."
+        )
+    elif remaining == 0:
+        reason = (
+            f"You've used all {limits.per_user} of today's AI reviews. They reset "
+            "at midnight UTC; normal scheduling still works."
+        )
+    return UsageStatus(reason, remaining)
 
 
 def blocked_reason(counter: UsageCounter, limits: UsageLimits, user_id: str, day: date) -> str | None:
     """Why a new review can't run right now, or None if it can."""
-    if limits.per_day is not None and counter.total(day) >= limits.per_day:
-        return (
-            "AI review has reached today's limit for everyone using PawPal. "
-            "It resets at midnight UTC; normal scheduling still works."
-        )
-    if limits.per_user is not None and counter.count(user_id, day) >= limits.per_user:
-        return (
-            f"You've used all {limits.per_user} of today's AI reviews. They reset "
-            "at midnight UTC; normal scheduling still works."
-        )
-    return None
+    return usage_status(counter, limits, user_id, day).reason
 
 
 def remaining_for_user(counter: UsageCounter, limits: UsageLimits, user_id: str, day: date) -> int | None:
-    if limits.per_user is None:
-        return None
-    return max(0, limits.per_user - counter.count(user_id, day))
+    return usage_status(counter, limits, user_id, day).remaining
 
 
 class MemoryUsageCounter:
@@ -104,6 +121,9 @@ class MemoryUsageCounter:
     def total(self, day: date) -> int:
         with self._lock:
             return sum(n for (_, d), n in self._counts.items() if d == day)
+
+    def counts(self, user_id: str, day: date) -> tuple[int, int]:
+        return self.count(user_id, day), self.total(day)
 
     def record(self, user_id: str, day: date) -> None:
         with self._lock:
@@ -153,6 +173,20 @@ class SqlUsageCounter:
     def total(self, day: date) -> int:
         t = self.table
         return self._read(self._sa.select(self._sa.func.sum(t.c.count)).where(t.c.day == day))
+
+    def counts(self, user_id: str, day: date) -> tuple[int, int]:
+        """Both numbers in one query: one network round trip, not two."""
+        sa, t = self._sa, self.table
+        mine = sa.func.sum(sa.case((t.c.user_id == user_id, t.c.count), else_=0))
+        statement = sa.select(mine, sa.func.sum(t.c.count)).where(t.c.day == day)
+        try:
+            with self.engine.connect() as conn:
+                user_count, total = conn.execute(statement).one()
+        except sa.exc.SQLAlchemyError as exc:
+            raise StorageError(
+                f"AI review usage could not be checked ({type(exc).__name__})."
+            ) from None
+        return int(user_count or 0), int(total or 0)
 
     def record(self, user_id: str, day: date) -> None:
         sa, t = self._sa, self.table
