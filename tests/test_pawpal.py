@@ -153,7 +153,6 @@ class TestRecurrence(unittest.TestCase):
         )
 
     def test_daily_task_spawns_next_day(self):
-        from datetime import timedelta
         task = self._make_recurring("daily")
         self.scheduler.addTask(task)
 
@@ -167,7 +166,6 @@ class TestRecurrence(unittest.TestCase):
         self.assertIn(next_task, self.scheduler.tasks)
 
     def test_weekly_task_spawns_next_week(self):
-        from datetime import timedelta
         task = self._make_recurring("weekly")
         self.scheduler.addTask(task)
 

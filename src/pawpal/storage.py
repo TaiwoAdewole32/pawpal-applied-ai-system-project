@@ -127,7 +127,8 @@ class SqlStore:
         # Serialize first: a TypeError/ValueError here leaves the database untouched.
         payload = json.dumps(owner.to_dict(), ensure_ascii=False, allow_nan=False)
         now = datetime.now(timezone.utc)
-        try:
+
+        def write() -> None:
             with self.engine.begin() as conn:
                 updated = conn.execute(
                     sa.update(self.table)
@@ -140,6 +141,14 @@ class SqlStore:
                             user_id=user_id, data=payload, updated_at=now
                         )
                     )
+
+        try:
+            try:
+                write()
+            except sa.exc.IntegrityError:
+                # A concurrent first save (e.g. a second tab) inserted the row
+                # between our update and insert; retrying takes the update path.
+                write()
         except sa.exc.SQLAlchemyError as exc:
             raise StorageError(
                 f"Your changes could not be saved ({type(exc).__name__})."

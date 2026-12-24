@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import threading
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -201,6 +202,30 @@ class CallMetadata:
             "request_id": self.request_id,
             "stop_reason": self.stop_reason,
         }
+
+
+class ThreadLocalLastCall:
+    """Gives a client a per-thread ``last_call``.
+
+    The app shares one client across every visitor's session, and Streamlit
+    runs each session in its own thread. A plain attribute would let one
+    user's concurrent call overwrite ``last_call`` before another user's
+    review read it, mixing their call records.
+    """
+
+    @property
+    def last_call(self) -> CallMetadata | None:
+        return getattr(self._last_call_local(), "value", None)
+
+    @last_call.setter
+    def last_call(self, value: CallMetadata | None) -> None:
+        self._last_call_local().value = value
+
+    def _last_call_local(self) -> threading.local:
+        local = self.__dict__.get("_last_call_store")
+        if local is None:
+            local = self.__dict__.setdefault("_last_call_store", threading.local())
+        return local
 
 
 def serialize_prompt_payload(

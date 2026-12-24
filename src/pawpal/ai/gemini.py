@@ -10,6 +10,7 @@ from typing import Any
 from pawpal.ai.base import (
     AIConfigError,
     CallMetadata,
+    ThreadLocalLastCall,
     parse_model_json_object,
     safe_request_error,
     select_model_name,
@@ -27,7 +28,7 @@ DEFAULT_TIMEOUT_SECONDS = 60.0
 MODEL_ID_PATTERN = re.compile(r"^gemini-[a-z0-9][a-z0-9._-]*$", re.IGNORECASE)
 
 
-class GeminiAIClient:
+class GeminiAIClient(ThreadLocalLastCall):
     """Production ``AIClient`` backed by the Gemini SDK."""
 
     provider = PROVIDER

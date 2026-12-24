@@ -46,8 +46,6 @@ from pawpal.snapshot import (
     MAX_SUMMARY_LENGTH,
     MAX_TASK_IDS_PER_ISSUE,
     RepairResult,
-    ScheduleSnapshot,
-    TaskSnapshot,
     build_schedule_snapshot,
 )
 

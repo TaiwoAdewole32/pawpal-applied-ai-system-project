@@ -26,6 +26,7 @@ from pawpal.ai.base import (
     AIConfigError,
     AIResponseParseError,
     CallMetadata,
+    ThreadLocalLastCall,
     parse_model_json_object,
     safe_request_error,
     select_model_name,
@@ -66,7 +67,7 @@ def _select_effort(value: object) -> str | None:
     return normalized
 
 
-class AnthropicAIClient:
+class AnthropicAIClient(ThreadLocalLastCall):
     """Production ``AIClient`` backed by the Anthropic Messages API."""
 
     provider = PROVIDER

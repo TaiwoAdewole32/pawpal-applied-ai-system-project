@@ -1,6 +1,15 @@
 import datetime
+import importlib.util
 import os
+import sys
 import uuid
+from pathlib import Path
+
+# Hosts that install only the dependencies (not this project itself) would
+# otherwise fail on `import pawpal`; fall back to the bundled src/ package.
+if importlib.util.find_spec("pawpal") is None:
+    sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
+
 import pandas as pd
 import streamlit as st
 from dotenv import dotenv_values, find_dotenv
@@ -8,8 +17,15 @@ from pawpal.domain import (
     ALWAYS_FIXED_TASK_TYPES,
     MEDICATION_MAX_SHIFT_MINUTES,
     MEDICATION_TASK_TYPES,
+    CorruptDataError,
+    Flexibility,
+    Owner,
+    Pet,
+    Priority,
+    Task,
+    format_duration,
+    format_time,
 )
-from pawpal.domain import CorruptDataError, Pet, Priority, Task, Owner, Flexibility, format_time, format_duration
 from pawpal.demo_data import SAMPLE_SPAN_MINUTES, add_sample_pets_and_tasks, can_add_samples
 from pawpal.persistence import backup_corrupt_file
 from pawpal.storage import FileStore, OwnerStore, SqlStore, StorageError
@@ -774,7 +790,12 @@ def _fixed_conflict_pairs(run: object) -> list[tuple[str, str]]:
         a = tasks.get(getattr(conflict, "task_id_a", None))
         b = tasks.get(getattr(conflict, "task_id_b", None))
         if a is not None and b is not None and protected(a) and protected(b):
-            pairs.append((label(a), label(b)))
+            # Snapshot order follows random task IDs; show earliest first.
+            first, second = sorted(
+                (a, b),
+                key=lambda t: (getattr(t, "preferred_time", ""), label(t)),
+            )
+            pairs.append((label(first), label(second)))
     return pairs
 
 
@@ -1474,7 +1495,12 @@ def _get_sql_store(url: str) -> SqlStore:
     kwargs: dict = {"pool_pre_ping": True}  # reconnect after Neon scales to zero
     url = _normalize_database_url(url)
     if url.startswith("postgresql+pg8000"):
-        kwargs["connect_args"] = {"ssl_context": ssl.create_default_context()}
+        kwargs["connect_args"] = {
+            "ssl_context": ssl.create_default_context(),
+            # Fail with a clear error instead of hanging if the database is
+            # unreachable. Generous enough for Neon waking from scale-to-zero.
+            "timeout": 20,
+        }
     return SqlStore(sqlalchemy.create_engine(url, **kwargs))
 
 

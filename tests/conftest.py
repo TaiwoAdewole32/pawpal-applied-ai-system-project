@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 from datetime import date, time
+from pathlib import Path
 
 import pytest
+from streamlit.testing.v1 import AppTest
 
 from pawpal.domain import Flexibility, Owner, Pet, Priority, Task
 from pawpal.snapshot import (
@@ -11,6 +13,28 @@ from pawpal.snapshot import (
     TaskSnapshot,
     build_schedule_snapshot,
 )
+
+
+APP_PATH = str(Path(__file__).resolve().parents[1] / "app.py")
+
+
+@pytest.fixture
+def app(tmp_path, monkeypatch):
+    """A fresh app session in an empty directory with a scripted AI client.
+
+    The working directory is a temp folder, so the developer's data.json is
+    never touched, and no test ever calls a real AI provider.
+    """
+    from support.fakes import QueueAIClient
+
+    monkeypatch.chdir(tmp_path)
+    for name in ("ANTHROPIC_API_KEY", "GEMINI_API_KEY", "PAWPAL_AI_PROVIDER"):
+        monkeypatch.delenv(name, raising=False)
+    at = AppTest.from_file(APP_PATH, default_timeout=60)
+    at.session_state["ai_client"] = QueueAIClient()
+    at.session_state["ai_status"] = "ready"
+    at.session_state["ai_config_warning"] = None
+    return at.run()
 
 
 @pytest.fixture(autouse=True)

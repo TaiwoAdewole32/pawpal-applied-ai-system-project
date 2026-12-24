@@ -156,7 +156,8 @@ class SqlUsageCounter:
 
     def record(self, user_id: str, day: date) -> None:
         sa, t = self._sa, self.table
-        try:
+
+        def increment() -> None:
             with self.engine.begin() as conn:
                 updated = conn.execute(
                     sa.update(t)
@@ -166,6 +167,14 @@ class SqlUsageCounter:
                 if not updated:
                     conn.execute(sa.insert(t).values(user_id=user_id, day=day, count=1))
                 conn.execute(sa.delete(t).where(t.c.day < day - timedelta(days=_KEEP_DAYS)))
+
+        try:
+            try:
+                increment()
+            except sa.exc.IntegrityError:
+                # Another request created today's row between our update and
+                # insert; the row exists now, so the retry's update succeeds.
+                increment()
         except sa.exc.SQLAlchemyError as exc:
             raise StorageError(
                 f"AI review usage could not be recorded ({type(exc).__name__})."

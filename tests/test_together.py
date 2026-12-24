@@ -15,7 +15,7 @@ import pytest
 from pawpal.domain import Owner, Pet, Priority, Task
 from pawpal.snapshot import build_schedule_snapshot
 from pawpal.validator import ScheduleValidator, find_conflicts
-from test_ui_flows import add_task, app, goto, owner_of, widget, with_owner_and_pets  # noqa: F401
+from test_ui_flows import add_task, goto, owner_of, widget, with_owner_and_pets
 
 TODAY = dt.date.today()
 

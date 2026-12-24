@@ -12,10 +12,8 @@ import datetime as dt
 import json
 from pathlib import Path
 
-import pytest
 from streamlit.testing.v1 import AppTest
 
-from support.fakes import QueueAIClient
 
 APP = str(Path(__file__).resolve().parents[1] / "app.py")
 
@@ -23,17 +21,7 @@ APP = str(Path(__file__).resolve().parents[1] / "app.py")
 # --- driving helpers -------------------------------------------------------
 
 
-@pytest.fixture
-def app(tmp_path, monkeypatch):
-    """A fresh app session in an empty directory with a scripted AI client."""
-    monkeypatch.chdir(tmp_path)
-    for name in ("ANTHROPIC_API_KEY", "GEMINI_API_KEY", "PAWPAL_AI_PROVIDER"):
-        monkeypatch.delenv(name, raising=False)
-    at = AppTest.from_file(APP, default_timeout=60)
-    at.session_state["ai_client"] = QueueAIClient()
-    at.session_state["ai_status"] = "ready"
-    at.session_state["ai_config_warning"] = None
-    return at.run()
+# The `app` fixture (a fresh session with a scripted AI) lives in conftest.py.
 
 
 def widget(seq, label, nth=0):
