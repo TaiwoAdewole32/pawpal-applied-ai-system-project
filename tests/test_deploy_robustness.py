@@ -107,3 +107,44 @@ def test_app_falls_back_to_src_when_pawpal_is_not_installed(tmp_path):
     )
     assert result.returncode == 0, result.stderr[-2000:]
     assert Path(result.stdout.strip().splitlines()[-1]) == src / "pawpal"
+
+
+# --- code updates without a server restart -----------------------------------
+
+
+def test_code_version_changes_when_package_source_changes(tmp_path, monkeypatch):
+    """Streamlit Cloud pulls new code into the running server. The cached
+    store, usage counter and AI client must then be rebuilt from the new
+    classes, so their cache key includes a fingerprint of the package."""
+    import pawpal
+
+    import app
+
+    package = tmp_path / "pawpal"
+    package.mkdir()
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    module = package / "usage.py"
+    module.write_text("def counts(): ...\n", encoding="utf-8")
+    monkeypatch.setattr(pawpal, "__file__", str(package / "__init__.py"))
+
+    before = app._code_version()
+    assert app._code_version() == before  # stable between reruns
+    module.write_text("def counts(): ...\ndef new_method(): ...\n", encoding="utf-8")
+    assert app._code_version() != before
+
+
+def test_cached_database_objects_are_rebuilt_for_new_code(tmp_path, monkeypatch):
+    """Regression: after a deploy, AI Review crashed with AttributeError on
+    `counter.counts` because the cached counter was built by the old class."""
+    import app
+
+    monkeypatch.setenv("PAWPAL_STORAGE", "database")
+    monkeypatch.setenv("PAWPAL_DATABASE_URL", f"sqlite:///{tmp_path / 'app.db'}")
+
+    monkeypatch.setattr(app, "_code_version", lambda: "old-code")
+    old_counter, old_store = app._usage_counter(), app._store()
+    assert app._usage_counter() is old_counter  # still cached within one version
+
+    monkeypatch.setattr(app, "_code_version", lambda: "new-code")
+    assert app._usage_counter() is not old_counter
+    assert app._store() is not old_store

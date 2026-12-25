@@ -67,9 +67,31 @@ SENTINEL_NOTICE_KEY = "sentinel_notice"
 SENTINEL_IDLE_STATUS = "idle"
 MAX_SENTINEL_HISTORY = 20
 
+def _code_version() -> str:
+    """Fingerprint of the pawpal package's source files.
+
+    Passed to every ``st.cache_resource`` function so that a deploy that
+    updates the code without restarting the server (as Streamlit Community
+    Cloud does) rebuilds the cached store, usage counter and AI client from
+    the new classes. Without it, Streamlit keeps serving objects built by the
+    old code, which lack any newly added methods.
+    Uses file sizes and modification times only, so it is cheap on every rerun.
+    """
+    import hashlib
+
+    import pawpal
+
+    digest = hashlib.sha256()
+    package_dir = Path(pawpal.__file__).resolve().parent
+    for path in sorted(package_dir.rglob("*.py")):
+        stat = path.stat()
+        digest.update(f"{path.relative_to(package_dir)}:{stat.st_size}:{stat.st_mtime_ns};".encode())
+    return digest.hexdigest()[:16]
+
+
 @st.cache_resource
-def _get_ai_client() -> AIClient:
-    """Build the configured provider's client once per app process.
+def _get_ai_client(code_version: str) -> AIClient:
+    """Build the configured provider's client once per app process and code version.
 
     The provider comes from PAWPAL_AI_PROVIDER (or whichever API key is set).
     A configuration error is raised, not cached, so "Retry AI Configuration"
@@ -206,8 +228,12 @@ def store_sentinel_run(run: object, state=None) -> None:
     target[SENTINEL_STATUS_KEY] = status
 
 
-def run_sentinel_review(owner: Owner):
-    """Execute one Sentinel review and persist its safe UI state."""
+def run_sentinel_review(owner: Owner, progress=None):
+    """Execute one Sentinel review and persist its safe UI state.
+
+    ``progress(percent, message)`` is forwarded to the pipeline so the UI can
+    follow each real stage while the AI calls run.
+    """
     clear_pending_sentinel_review()
 
     if not isinstance(owner, Owner):
@@ -221,7 +247,7 @@ def run_sentinel_review(owner: Owner):
 
     try:
         sentinel = _new_sentinel(ai_client)
-        run = sentinel.review_plan(owner)
+        run = sentinel.review_plan(owner, progress=progress)
     except Exception as exc:
         # Do not surface raw exception text because third-party SDK errors may
         # contain request details. The base PawPal+ workflow remains usable.
@@ -1480,8 +1506,8 @@ def _database_url() -> str:
 
 
 @st.cache_resource
-def _get_sql_store(url: str) -> SqlStore:
-    """One shared store (and connection pool) per database URL.
+def _get_sql_store(url: str, code_version: str) -> SqlStore:
+    """One shared store (and connection pool) per database URL and code version.
 
     Postgres connections always use *verified* TLS: a default SSL context
     checks the server certificate and hostname. (pg8000's ``ssl_context=True``
@@ -1520,17 +1546,16 @@ def _normalize_database_url(url: str) -> str:
 
 
 @st.cache_resource
-def _get_usage_counter(url: str | None) -> UsageCounter:
+def _get_usage_counter(url: str | None, code_version: str) -> UsageCounter:
     """Database mode shares counts through the database; file mode keeps them in memory."""
     if url is None:
         return MemoryUsageCounter()
-    return SqlUsageCounter(_get_sql_store(url).engine)
+    return SqlUsageCounter(_get_sql_store(url, code_version).engine)
 
 
 def _usage_counter() -> UsageCounter:
-    if _storage_mode() == "database":
-        return _get_usage_counter(_database_url())
-    return _get_usage_counter(None)
+    url = _database_url() if _storage_mode() == "database" else None
+    return _get_usage_counter(url, _code_version())
 
 
 def _usage_limits() -> UsageLimits:
@@ -1543,7 +1568,7 @@ def _usage_limits() -> UsageLimits:
 
 def _store() -> OwnerStore:
     if _storage_mode() == "database":
-        return _get_sql_store(_database_url())
+        return _get_sql_store(_database_url(), _code_version())
     return FileStore(DATA_FILE)
 
 
@@ -2328,21 +2353,29 @@ def render_ai_generation_control(owner: Owner) -> None:
     if limits.enabled:
         _render_reviews_left(limits, remaining)
     if clicked:
-        progress = st.progress(0, text="Preparing the current schedule...")
-        progress.progress(20, text="Creating the draft schedule...")
-        progress.progress(45, text="Reviewing conflicts and task flexibility...")
-        run = run_sentinel_review(owner)
-        progress.progress(90, text="Checking all proposed changes with guardrails...")
-
-        run_status = _enum_text(getattr(run, "status", None), "failed")
-        if run is not None and run_status in {
-            WorkflowStatus.NO_REPAIR_NEEDED.value,
-            WorkflowStatus.AWAITING_OWNER_APPROVAL.value,
-            WorkflowStatus.HUMAN_REVIEW_REQUIRED.value,
-        }:
-            progress.progress(100, text="Review complete.")
-        else:
-            progress.progress(100, text="Review stopped without changing the schedule.")
+        # The status box's spinner keeps moving while an AI call is in flight;
+        # the bar advances as each real pipeline stage starts.
+        with st.status("Sentinel is reviewing your schedule...", expanded=True) as box:
+            progress = st.progress(0, text="Preparing the current schedule...")
+            run = run_sentinel_review(
+                owner,
+                progress=lambda percent, message: progress.progress(percent, text=message),
+            )
+            run_status = _enum_text(getattr(run, "status", None), "failed")
+            if run is not None and run_status in {
+                WorkflowStatus.NO_REPAIR_NEEDED.value,
+                WorkflowStatus.AWAITING_OWNER_APPROVAL.value,
+                WorkflowStatus.HUMAN_REVIEW_REQUIRED.value,
+            }:
+                progress.progress(100, text="Review complete.")
+                box.update(label="Review complete.", state="complete", expanded=False)
+            else:
+                progress.progress(100, text="Review stopped without changing the schedule.")
+                box.update(
+                    label="Review stopped without changing the schedule.",
+                    state="error",
+                    expanded=True,  # keep any failure message visible
+                )
 
 
 def render_ai_review_section() -> None:
@@ -2543,7 +2576,7 @@ def _init_ai_client_state() -> None:
     """Create this session's AI client once, or record why it is unavailable."""
     if "ai_client" not in st.session_state:
         try:
-            st.session_state.ai_client = _get_ai_client()
+            st.session_state.ai_client = _get_ai_client(_code_version())
             st.session_state.ai_status = "ready"
             st.session_state.ai_config_warning = getattr(
                 st.session_state.ai_client,

@@ -1441,3 +1441,49 @@ def test_retrieval_failure_degrades_to_deterministic_evidence_only():
     assert run.status is WorkflowStatus.AWAITING_OWNER_APPROVAL
     assert run.retrieved_rules == ()
     assert any("retrieval was unavailable" in warning for warning in run.warnings)
+
+
+# --- live progress reporting --------------------------------------------------
+
+
+def _progress_log():
+    from support.builders import owner_with_overlap
+
+    owner, _, _ = owner_with_overlap()
+    return owner, []
+
+
+def test_review_reports_each_real_stage_in_order():
+    from support.fakes import QueueAIClient
+    from support.responses import critic_needs, no_rules, repair_move
+
+    from pawpal.sentinel import PawPalSentinel, WorkflowStatus
+
+    owner, seen = _progress_log()
+    client = QueueAIClient(critic_needs(("med-1", "walk-1")), repair_move("09:00"))
+    sentinel = PawPalSentinel(client, rule_retriever=no_rules, enable_logging=False)
+    run = sentinel.review_plan(owner, progress=lambda pct, msg: seen.append((pct, msg)))
+
+    assert run.status is WorkflowStatus.AWAITING_OWNER_APPROVAL
+    percents = [pct for pct, _ in seen]
+    assert percents == sorted(percents) and len(percents) >= 5
+    messages = " | ".join(msg for _, msg in seen)
+    assert "reviewing conflicts" in messages and "proposing time changes" in messages
+    assert "guardrails" in messages
+
+
+def test_broken_progress_callback_never_breaks_the_review():
+    from support.fakes import QueueAIClient
+    from support.responses import critic_needs, no_rules, repair_move
+
+    from pawpal.sentinel import PawPalSentinel, WorkflowStatus
+
+    owner, _ = _progress_log()
+
+    def explode(pct, msg):
+        raise RuntimeError("UI went away")
+
+    client = QueueAIClient(critic_needs(("med-1", "walk-1")), repair_move("09:00"))
+    sentinel = PawPalSentinel(client, rule_retriever=no_rules, enable_logging=False)
+    run = sentinel.review_plan(owner, progress=explode)
+    assert run.status is WorkflowStatus.AWAITING_OWNER_APPROVAL

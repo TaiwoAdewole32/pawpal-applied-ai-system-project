@@ -671,11 +671,32 @@ class PawPalSentinel:
             )
         return self._finalize_decision(run, result)
 
-    def review_plan(self, owner: Owner) -> AgentRun:
-        """Execute, log exactly once, and stop before any live mutation."""
-        return self._finalize_run(self._review_plan_unlogged(owner))
+    def review_plan(
+        self,
+        owner: Owner,
+        progress: Callable[[int, str], None] | None = None,
+    ) -> AgentRun:
+        """Execute, log exactly once, and stop before any live mutation.
 
-    def _review_plan_unlogged(self, owner: Owner) -> AgentRun:
+        ``progress(percent, message)`` is called as each real stage starts, so
+        a UI can show where the review is while it waits on the AI. A failing
+        callback never affects the review.
+        """
+        def report(percent: int, message: str) -> None:
+            if progress is None:
+                return
+            try:
+                progress(percent, message)
+            except Exception:
+                pass
+
+        return self._finalize_run(self._review_plan_unlogged(owner, report))
+
+    def _review_plan_unlogged(
+        self,
+        owner: Owner,
+        report: Callable[[int, str], None] = lambda percent, message: None,
+    ) -> AgentRun:
         """Execute Phase 5.2/5.3 with at most one repair revision."""
         if not isinstance(owner, Owner):
             return AgentRun(
@@ -686,6 +707,7 @@ class PawPalSentinel:
         warnings: list[str] = []
         self._ai.calls = []
 
+        report(10, "Building the draft schedule...")
         # 1-3: Generate the existing deterministic draft, snapshot it, and
         # collect deterministic conflict/unscheduled evidence.
         scheduler = owner.scheduler
@@ -734,6 +756,7 @@ class PawPalSentinel:
         # 4-5: Build the query only from structured evidence and retrieve up to
         # three project-controlled rule sections. Retrieval failure degrades to
         # empty evidence rather than crashing normal PawPal+.
+        report(20, "Looking up pet-care rules...")
         retrieval_query = build_retrieval_query(
             snapshot,
             conflicts=conflicts,
@@ -773,6 +796,7 @@ class PawPalSentinel:
 
         # 6-7: Critic identifies issues only. Typed parsing errors never reach
         # repair or mutation logic.
+        report(30, "AI is reviewing conflicts and task flexibility...")
         try:
             critic_result = self.critic.critique(
                 snapshot,
@@ -854,6 +878,10 @@ class PawPalSentinel:
         previous_validation: ValidationResult | None = None
 
         for attempt_number in range(1, self.MAX_REPAIR_ATTEMPTS + 1):
+            if attempt_number == 1:
+                report(55, "AI is proposing time changes...")
+            else:
+                report(75, "AI is revising its proposal to pass the guardrails...")
             try:
                 if attempt_number == 1:
                     repair_result = self.repair_agent.propose(
@@ -900,6 +928,7 @@ class PawPalSentinel:
                     repair_attempts=tuple(attempts),
                 )
 
+            report(70 if attempt_number == 1 else 90, "Checking the proposed changes with guardrails...")
             try:
                 validation = self.validator.validate(
                     snapshot,
