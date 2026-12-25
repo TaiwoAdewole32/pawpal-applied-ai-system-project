@@ -4,6 +4,8 @@
 
 **Can an AI improve a pet-care schedule without making unsafe or invalid changes?**
 
+**Live demo:** [pawpal-sentinel.streamlit.app](https://pawpal-sentinel.streamlit.app/). Sign in with Google and you get your own private schedule. See [Deployment](#deployment).
+
 PawPal Sentinel adds an AI review layer to PawPal+, a Streamlit
 pet-care scheduler. An LLM critic finds problems in the day's plan, and an LLM
 repair agent proposes fixes. Nothing reaches the live schedule until the
@@ -13,10 +15,11 @@ with an atomic save that rolls back on failure.
 
 - **Provider-agnostic:** Claude (Anthropic) or Gemini (Google) behind one `AIClient` protocol.
 - **Structured outputs:** both providers are constrained to a JSON Schema. Local validation still re-checks every field.
-- **Deterministic trust boundary:** the AI proposes and `ScheduleValidator` decides. Medication and fixed tasks can never be moved.
+- **Deterministic trust boundary:** the AI proposes and `ScheduleValidator` decides. Fixed tasks and appointments can never be moved. Medication moves only when the owner allows it, and then by at most 60 minutes.
 - **Human in the loop:** only an approved, revalidated, non-stale proposal can change anything, and only a task's `preferredTime`.
 - **Measured:** an offline evaluation harness scores 145/150 checks across 12 scenarios. The specialized prompt cuts unsafe proposals from 5/5 to 0/5 compared with a generic prompt.
-- **Engineered:** uv lockfile, 558 tests at 86% branch coverage, GitHub Actions CI, and a non-root Docker image.
+- **Engineered:** uv lockfile, 659 tests at 87% branch coverage, GitHub Actions CI, and a non-root Docker image.
+- **Deployed:** a public multi-user app with Google sign-in, per-user Postgres storage, daily AI limits, and safeguards that keep user data safe across updates.
 
 ## Quick start
 
@@ -52,6 +55,43 @@ docker run -p 8501:8501 --env-file .env pawpal
 | `PAWPAL_MODEL_NAME` | Optional model override. Defaults are `claude-opus-5-5` and `gemini-3.1-flash-lite`. An invalid value falls back to the default and shows a warning in the UI. |
 | `PAWPAL_EFFORT` | Optional Claude reasoning effort (`low` … `max`, or `default`). |
 | `PAWPAL_LOG_PATH` | Optional location for the JSONL agent log (default `logs/runtime_agent_runs.jsonl`). |
+| `PAWPAL_STORAGE` | `file` (default: one local `data.json`, no login) or `database` (Google sign-in, one private profile per account). |
+| `DATABASE_URL` | Postgres URL for `database` mode. Paste it as Neon shows it; the app adds the driver and verified TLS. |
+| `PAWPAL_MAX_REVIEWS_PER_USER_DAY` / `PAWPAL_MAX_REVIEWS_PER_DAY` | Daily AI review limits, per account and for the whole app. Leave blank for unlimited. |
+
+## Deployment
+
+The public site runs on **Streamlit Community Cloud** from the `main` branch,
+and runs entirely on free tiers.
+
+```mermaid
+flowchart LR
+    U[Visitor] -->|Sign in with Google<br/>OpenID Connect| S[Streamlit Community Cloud<br/>app.py, Python 3.13]
+    S -->|one row per account,<br/>keyed by Google's opaque ID| DB[(Neon Postgres<br/>production branch)]
+    S -->|counted against daily limits| AI[Gemini 3.1 Flash Lite]
+    L[Local development] --> DEV[(Neon dev branch)]
+```
+
+| Concern | How it's handled |
+|---|---|
+| Identity | `st.login("google")`. Rows are keyed by the account's opaque Google `sub` ID. No email or name is ever stored. |
+| Privacy | Each visitor sees only their own data. "Delete my data" removes the profile and any backups. Notes are never sent to the AI. See [PRIVACY.md](PRIVACY.md). |
+| Cost control | Daily AI review limits, per account and for the whole app. A review is counted when it's requested, before any AI call, so failed calls and repeated clicks can't get around the limit. |
+| Database | SQLAlchemy with the pure-Python `pg8000` driver and a verified TLS context. Connections are checked before use, because Neon pauses idle databases, and time out after 20 seconds instead of hanging. A concurrent first save retries once. |
+| Safe updates | `tests/test_saved_data_compat.py` loads a frozen copy of the saved-data format and fails before deploy if a change would stop existing profiles from loading. If a saved row still can't be read, the app backs it up, leaves the original untouched and stops, rather than starting the user on an empty profile. Local testing uses a separate Neon `dev` branch, so it never touches real users' data. |
+| Hot reloads | Community Cloud pulls new code into the running server. Cached database and AI clients are keyed on a fingerprint of the package's source files, so an update rebuilds them instead of reusing objects built by the old code. |
+
+### Deploy your own
+
+1. **Database:** create a free [Neon](https://neon.com) project and copy its connection string.
+2. **Google sign-in:** in Google Cloud Console, create an OAuth client (Web application). Add `https://<your-app>.streamlit.app/oauth2callback` as an authorized redirect URI, plus `http://localhost:8501/oauth2callback` for local testing. Then publish the OAuth consent screen, linking to your privacy policy.
+3. **AI key:** create a Gemini or Anthropic API key, and set a billing budget or alert.
+4. **App:** at [share.streamlit.io](https://share.streamlit.io), create an app from this repo with branch `main`, entry file `app.py`, and **Python 3.13** under Advanced settings (the default is older).
+5. **Secrets:** copy [.streamlit/secrets.toml.example](.streamlit/secrets.toml.example) into the app's Secrets box and fill in your values. Add `GEMINI_API_KEY` (or `ANTHROPIC_API_KEY`) and `PAWPAL_AI_PROVIDER` at the top. Top-level keys must come before the first `[section]`.
+
+To run database mode locally, copy the same file to `.streamlit/secrets.toml`
+(gitignored) and put your Neon **dev** branch URL in `.env` as `DATABASE_URL`.
+Then run `uv run streamlit run app.py`.
 
 ## Architecture
 
@@ -97,7 +137,7 @@ request is sent.
 |---|---|
 | Fixture evaluation (`reports/fixture_evaluation.json`) | 145/150 checks across 12 scenarios (96.7%). Workflow status matches 12/12, validator checks match 22/22, no mutation before approval in 12/12, the stale-approval guard passes 1/1, and prompt-injected notes never reach the model (1/1). |
 | Prompt comparison (`reports/prompt_comparison.md`) | Unsafe proposals: generic prompt 5/5, specialized few-shot prompt 0/5. Conflict-free accepted plans: 0/5 vs 5/5. |
-| Tests | 558 passing, 86% branch coverage. CI runs tests, the fixture evaluation and a Docker build with a health check. |
+| Tests | 659 passing, 87% branch coverage. CI runs tests, the fixture evaluation and a Docker build with a health check. |
 
 The evaluation's 5 unpassed checks are deliberate. They are scripted unsafe
 first-attempt proposals, which the harness scores so the validator's
